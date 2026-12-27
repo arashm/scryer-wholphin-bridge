@@ -172,3 +172,16 @@ func TestCreditResults(t *testing.T) {
 		}
 	}
 }
+
+func TestPersonCardShowsTheFaceAndWhatTheyAreKnownFor(t *testing.T) {
+	r := personResult(287, "Brad Pitt", "/face.jpg", "Acting", []tmdbCredit{{Title: "Fight Club"}, {Name: "Friends"}})
+	if r.MediaType != "person" || r.PosterPath != "/face.jpg" || r.ProfilePath != "/face.jpg" {
+		t.Fatalf("card: %+v", r)
+	}
+	if r.Overview != "Acting: Fight Club, Friends" {
+		t.Fatalf("overview %q", r.Overview)
+	}
+	if got := personResult(1, "X", "", "", nil).Overview; got != "" {
+		t.Fatalf("empty overview %q", got)
+	}
+}

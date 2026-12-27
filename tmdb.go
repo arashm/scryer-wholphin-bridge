@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -475,4 +476,66 @@ func watchProviders(ctx context.Context, r *http.Request, token string) (any, er
 		return nil, &httpError{http.StatusBadGateway, "TMDB watch providers unavailable"}
 	}
 	return ps, nil
+}
+
+// tmdbSearch answers the search box from TMDB's multi search when there is a key. Scryer's
+// search returns up to 20 movies before any series, in no order of popularity, and no people:
+// "breaking bad" put El Camino and five fan shorts above the series, and "brad pitt" gave
+// documentaries about him. TMDB ranks movies, series and people together by popularity, so
+// the title or actor meant comes first, and a person opens their filmography in Wholphin.
+func tmdbSearch(ctx context.Context, token, q string, pg int) (any, error) {
+	var d struct {
+		TotalPages   int `json:"total_pages"`
+		TotalResults int `json:"total_results"`
+		Results      []struct {
+			tmdbCredit
+			ProfilePath string       `json:"profile_path"`
+			Department  string       `json:"known_for_department"`
+			KnownFor    []tmdbCredit `json:"known_for"`
+		}
+	}
+	v := url.Values{"query": {q}, "page": {strconv.Itoa(pg)}, "include_adult": {"false"}}
+	if err := tmdbGet(ctx, "/search/multi?"+v.Encode(), &d); err != nil {
+		return nil, err
+	}
+	rs, titles, at := []result{}, []tmdbCredit{}, []int{}
+	for _, x := range d.Results {
+		switch x.MediaType {
+		case "movie", "tv":
+			at = append(at, len(rs))
+			titles = append(titles, x.tmdbCredit)
+			rs = append(rs, result{})
+		case "person":
+			if x.Adult || x.ProfilePath == "" && len(x.KnownFor) == 0 {
+				continue // nameless extras with no picture and no credits only bury the real hits
+			}
+			rs = append(rs, personResult(x.ID, x.Name, x.ProfilePath, x.Department, x.KnownFor))
+		}
+	}
+	filled, err := fillMediaInfo(ctx, token, creditResults(titles))
+	if err != nil {
+		return nil, err
+	}
+	for i, r := range filled { // creditResults keeps every movie and tv entry, so indexes line up
+		rs[at[i]] = r
+	}
+	pages := min(d.TotalPages, 500)
+	return page{Page: pg, TotalPages: pages, TotalResults: min(d.TotalResults, pages*pageSize), Results: rs}, nil
+}
+
+// personResult is a person as a search card. Wholphin draws every search card from posterPath
+// and its text from overview, so the face goes in both image fields and "known for" in the overview.
+func personResult(id int, name, profile, dept string, known []tmdbCredit) result {
+	names := []string{}
+	for _, k := range known {
+		if t := cmp.Or(k.Title, k.Name); t != "" {
+			names = append(names, t)
+		}
+	}
+	overview := dept
+	if len(names) > 0 {
+		overview = strings.TrimSpace(dept + ": " + strings.Join(names, ", "))
+		overview = strings.TrimPrefix(overview, ": ")
+	}
+	return result{ID: id, MediaType: "person", Name: name, Overview: overview, PosterPath: profile, ProfilePath: profile}
 }
