@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -148,25 +149,32 @@ type page struct {
 
 // ---- helpers ----
 
-// hashID turns a Scryer string id into the Int Seerr wants.
+// hashID turns a Scryer string id into the positive Int Seerr wants.
 // ponytail: 31-bit hash, collisions are irrelevant at homelab scale.
 func hashID(s string) int {
 	h := fnv.New32a()
 	h.Write([]byte(s))
-	return int(h.Sum32() & 0x7fffffff)
+	n := int(h.Sum32() & 0x7fffffff)
+	if n == 0 {
+		return 1
+	}
+	return n
 }
 
 const (
-	permRequest      = 32
-	permAutoApprove  = 128
-	permRequestMovie = 262144
-	permRequestTV    = 524288
+	permRequest          = 32
+	permAutoApprove      = 128
+	permAutoApproveMovie = 256
+	permAutoApproveTV    = 512
+	permRequestMovie     = 262144
+	permRequestTV        = 524288
 )
 
 // permissions builds the Seerr bitmask from the facets of libraries the user can
 // request in / auto-approve in. Never grants MANAGE_REQUESTS or REQUEST_ADVANCED.
 func permissions(requestFacets, autoFacets []string) int {
-	movie, tv := contains(requestFacets, "MOVIE"), contains(requestFacets, "SERIES") || contains(requestFacets, "ANIME")
+	movie := slices.Contains(requestFacets, "MOVIE")
+	tv := slices.Contains(requestFacets, "SERIES") || slices.Contains(requestFacets, "ANIME")
 	p := 0
 	switch {
 	case movie && tv:
@@ -176,8 +184,15 @@ func permissions(requestFacets, autoFacets []string) int {
 	case tv:
 		p = permRequestTV
 	}
-	if len(autoFacets) > 0 && p != 0 {
+	autoMovie := movie && slices.Contains(autoFacets, "MOVIE")
+	autoTV := tv && (slices.Contains(autoFacets, "SERIES") || slices.Contains(autoFacets, "ANIME"))
+	switch {
+	case autoMovie && autoTV:
 		p |= permAutoApprove
+	case autoMovie:
+		p |= permAutoApproveMovie
+	case autoTV:
+		p |= permAutoApproveTV
 	}
 	return p
 }
@@ -207,7 +222,7 @@ func imagePath(u *string) string {
 func backdropPath(k string, tmdb int, backdrop, poster *string) string {
 	b, p := strings.TrimPrefix(imagePath(backdrop), "/images/media/"), strings.TrimPrefix(imagePath(poster), "/images/media/")
 	id := ""
-	if tmdb > 0 {
+	if tmdb > 0 && k != "" {
 		id = k[:1] + strconv.Itoa(tmdb)
 	}
 	if b == "" && p == "" && id == "" {
@@ -221,21 +236,26 @@ var imageRe = regexp.MustCompile(`^([0-9a-f]*)(?:-([0-9a-f]*)(?:-(?:([mt])([0-9]
 // imageRedirect maps a Seerr TMDB size + image hash to an image URL, or "" if there's none.
 // exists reports whether a Scryer image path loads. tmdbBackdrop returns a title's TMDB
 // backdrop file ("/x.jpg") or "". Both are only asked when needed.
-func imageRedirect(size, hash string, exists func(path string) bool, tmdbBackdrop func(kind string, id int) string) string {
+func imageRedirect(publicURL, size, hash string, exists func(path string) bool, tmdbBackdrop func(kind string, id int) string) string {
 	m := imageRe.FindStringSubmatch(hash)
 	if m == nil {
 		return ""
 	}
 	bg, poster, kind := m[1], m[2], map[string]string{"m": "movie", "t": "tv"}[m[3]]
 	id, _ := strconv.Atoi(m[4])
-	if !strings.Contains(size, "_and_h") { // poster sizes only ever get a plain poster hash
-		if bg == "" || m[2] != "" || id != 0 {
+	hasDash := strings.Contains(hash, "-")
+	isBackdropSize := strings.Contains(size, "_and_h") || size == "w1280" || (size == "original" && hasDash)
+	if !isBackdropSize { // poster sizes only ever get a plain poster hash
+		if bg == "" || hasDash {
 			return ""
 		}
-		return scryerPublicURL + "/images/media/" + bg + "/w250"
+		if size == "original" {
+			return publicURL + "/images/media/" + bg + "/original"
+		}
+		return publicURL + "/images/media/" + bg + "/w250"
 	}
 	if bg != "" && ((poster == "" && id == 0) || exists("/images/media/"+bg+"/w1280")) {
-		return scryerPublicURL + "/images/media/" + bg + "/w1280"
+		return publicURL + "/images/media/" + bg + "/w1280"
 	}
 	if id != 0 {
 		if f := tmdbBackdrop(kind, id); f != "" {
@@ -243,7 +263,7 @@ func imageRedirect(size, hash string, exists func(path string) bool, tmdbBackdro
 		}
 	}
 	if poster != "" {
-		return scryerPublicURL + "/images/media/" + poster + "/original"
+		return publicURL + "/images/media/" + poster + "/original"
 	}
 	return ""
 }
@@ -459,9 +479,10 @@ func seasonStatuses(t *title, reqs []scryerRequest) []season {
 			}
 		}
 	}
-	out := []season{}
+	out := make([]season, 0, len(byNum))
 	for n, st := range byNum {
 		out = append(out, season{ID: n, SeasonNumber: n, Status: st})
 	}
+	slices.SortFunc(out, func(a, b season) int { return a.SeasonNumber - b.SeasonNumber })
 	return out
 }

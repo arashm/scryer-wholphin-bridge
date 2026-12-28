@@ -3,7 +3,7 @@
 A small Go service that serves the part of the Seerr REST API (`/api/v1/...`) that Wholphin uses, and turns each call into a Scryer GraphQL call.
 
 ```
-Wholphin (TV) --Seerr REST--> bridge (Go) --GraphQL--> Scryer (https://scryer.lab.amousavi.dev/graphql)
+Wholphin (TV) --Seerr REST--> bridge (Go) --GraphQL--> Scryer (https://scryer.example.com/graphql)
 ```
 
 ## Resolved: who can request in Scryer

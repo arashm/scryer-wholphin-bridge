@@ -58,7 +58,7 @@ SCRYER_URL=https://scryer.example.com go run .
 | `SCRYER_PUBLIC_URL` | `SCRYER_URL` | Scryer URL as the **TV** reaches it. Images are redirected there |
 | `LISTEN_ADDR` | `:5055` | |
 | `TMDB_API_KEY` | unset | Optional. Adds genre rows, Discover filters, actor pages, cast, trailers, age ratings and missing overviews and backdrops (see below). A TMDB v3 API key or v4 read access token |
-| `BRIDGE_DRY_RUN` | off | `1` makes requests only preview (logged), so nothing is submitted |
+| `BRIDGE_DRY_RUN` | off | `1` previews/logs request submit, edit, and cancel calls without modifying Scryer |
 
 The bridge stores nothing. Each request carries the user's Scryer API key.
 
@@ -67,7 +67,7 @@ The bridge stores nothing. Each request carries the user's Scryer API key.
 Get a free key under *Settings → API* on [themoviedb.org](https://www.themoviedb.org/settings/api) and set `TMDB_API_KEY`. It fills these gaps in Scryer:
 
 - **Actor pages.** Scryer has no person data, so without a key the "more from this actor" grid is empty. With one, the bridge gets the actor's movies and series from TMDB and marks which ones are in your library or requested, using Scryer.
-- **Detail pages.** Cast and crew (including the director), trailers, the movie's age rating, the tagline and the series' episode runtime. Fetched from TMDB while Scryer is queried, so pages don't load slower. If TMDB fails, the page loads without them.
+- **Detail pages.** Cast and crew (including the director), trailers, age ratings (movies and TV), taglines, missing overviews, and series episode runtimes. Fetched from TMDB while Scryer is queried, so pages don't load slower. If TMDB fails, the page loads without them.
 - **Recommended row.** On detail pages, *Similar* comes from Scryer and *Recommended* from TMDB's recommendations, marked with what's in your library or requested. Without a key the Recommended row is hidden, since it would repeat Similar.
 - **Genre rows and filters.** The *Genres* rows on Discover, and the genre, studio (streaming service), rating, age rating and status filters on the Movies and TV grids. A filtered or re-sorted grid comes from TMDB, marked with what's in your library or requested. Unfiltered grids still come from Scryer. Genres and services are remembered for a week.
 - **Overviews and backdrops in lists.** Scryer's discovery rows have no descriptions and often no backdrop. The bridge gets both from TMDB with one request per title, and uses the poster only if TMDB has no backdrop either. Results are remembered for a week (in memory, so a restart forgets them). The first load of a Discover row can take a couple of seconds.
@@ -91,7 +91,7 @@ curl -H "X-Api-Key: $KEY" http://localhost:5055/api/v1/auth/me
 # {"id":...,"username":"tv","permissions":160}
 ```
 
-`permissions` is a Seerr bitmask: 32 = can request movies and TV, 128 = auto-approve. If it's 0 or missing, the user can't request anywhere. Check the permissions in step 1 (especially that *Manage Titles* is off).
+`permissions` is a Seerr bitmask: 32 = can request movies and TV, 128 = auto-approve (or 256 / 512 for movie-only / TV-only auto-approve). If it's 0 or missing, the user can't request anywhere. Check the permissions in step 1 (especially that *Manage Titles* is off). A lightweight `/healthz` endpoint is also available for health checks.
 
 Every call is logged as one line. Unsupported endpoints are logged as `unhandled:` and get 404.
 

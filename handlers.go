@@ -8,13 +8,18 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const pageSize = 20
+const (
+	pageSize        = 20
+	maxRequestLimit = 1000
+	maxBodyBytes    = 64 << 10
+)
 
 type httpError struct {
 	code int
@@ -31,14 +36,17 @@ type withStatus struct {
 
 type apiFunc func(ctx context.Context, r *http.Request, token string) (any, error)
 
-// api wraps a handler: requires the Scryer API key (Wholphin sends it as X-Api-Key)
-// and maps errors to HTTP statuses.
-func api(f apiFunc) http.HandlerFunc {
+// api wraps a handler: requires the Scryer API key (Wholphin sends it as X-Api-Key),
+// caps request body size, and maps errors to HTTP statuses.
+func (b *bridge) api(f apiFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := r.Header.Get("X-Api-Key")
 		if token == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"message": "missing X-Api-Key"})
 			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		}
 		v, err := f(r.Context(), r, token)
 		if err != nil {
@@ -73,6 +81,10 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+func healthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 func pathInt(r *http.Request, name string) (int, error) {
 	n, err := strconv.Atoi(r.PathValue(name))
 	if err != nil || n <= 0 {
@@ -88,15 +100,40 @@ func queryInt(r *http.Request, name string, def int) int {
 	return def
 }
 
+// cleanSeasons drops non-positive and duplicate season numbers, keeping sorted order.
+func cleanSeasons(xs []int) []int {
+	seen := map[int]bool{}
+	out := make([]int, 0, len(xs))
+	for _, n := range xs {
+		if n > 0 && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // ---- auth / settings ----
 
-func authMe(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) verifyAuth(ctx context.Context, token string) error {
+	var d struct{ Me *struct{ ID string } }
+	if err := b.gql(ctx, token, `{ me{id} }`, nil, &d); err != nil {
+		return err
+	}
+	if d.Me == nil {
+		return &httpError{http.StatusUnauthorized, "invalid Scryer API key"}
+	}
+	return nil
+}
+
+func (b *bridge) authMe(ctx context.Context, r *http.Request, token string) (any, error) {
 	var d struct {
 		Me *struct{ ID, Username string }
 		R  []struct{ Facet string }
 		A  []struct{ Facet string }
 	}
-	err := gql(ctx, token, `{ me{id username} r: libraries(permission:REQUEST){facet} a: libraries(permission:AUTO_APPROVE_REQUESTS){facet} }`, nil, &d)
+	err := b.gql(ctx, token, `{ me{id username} r: libraries(permission:REQUEST){facet} a: libraries(permission:AUTO_APPROVE_REQUESTS){facet} }`, nil, &d)
 	if err != nil {
 		return nil, err
 	}
@@ -121,28 +158,36 @@ func settingsPublic(w http.ResponseWriter, r *http.Request) {
 
 // ---- library lookup shared by every list ----
 
-// lookup fetches library titles + the user's requests for a set of tmdb ids in one call.
-func lookup(ctx context.Context, token string, ids []int) (*library, error) {
-	vals := []string{}
+// lookup fetches library titles + the user's active (PENDING/APPROVED) requests for a set of tmdb ids in one call.
+func (b *bridge) lookup(ctx context.Context, token string, ids []int) (*library, error) {
+	seen := make(map[int]bool, len(ids))
+	vals := make([]string, 0, len(ids))
 	for _, id := range ids {
-		vals = append(vals, strconv.Itoa(id))
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			vals = append(vals, strconv.Itoa(id))
+		}
 	}
 	var d struct {
 		Me *struct{ ID string }
 		T  []title
-		Q  []scryerRequest
+		QP []scryerRequest
+		QA []scryerRequest
 	}
-	q := `query($ids:[String!]!){ me{id} t: titlesByExternalIds(source:"tmdb", values:$ids){` + titleFields + `} q: myMediaRequests(limit:500){` + requestFields + `} }`
-	if err := gql(ctx, token, q, map[string]any{"ids": vals}, &d); err != nil {
+	q := `query($ids:[String!]!){ me{id} t: titlesByExternalIds(source:"tmdb", values:$ids){` + titleFields + `} qp: myMediaRequests(status:PENDING, limit:1000){` + requestFields + `} qa: myMediaRequests(status:APPROVED, limit:1000){` + requestFields + `} }`
+	if err := b.gql(ctx, token, q, map[string]any{"ids": vals}, &d); err != nil {
 		return nil, err
 	}
 	if d.Me == nil {
 		return nil, &httpError{http.StatusUnauthorized, "invalid Scryer API key"}
 	}
-	return newLibrary(d.T, d.Q, hashID(d.Me.ID)), nil
+	return newLibrary(d.T, append(d.QP, d.QA...), hashID(d.Me.ID)), nil
 }
 
-func fillMediaInfo(ctx context.Context, token string, rs []result) ([]result, error) {
+// fillMediaInfo attaches Scryer library/request status to rs. When fillOverviews is true
+// (for Scryer-sourced lists that omit descriptions), missing overviews are fetched from TMDB
+// in parallel with the Scryer lookup.
+func (b *bridge) fillMediaInfo(ctx context.Context, token string, rs []result, fillOverviews bool) ([]result, error) {
 	ids := make([]int, len(rs))
 	for i, r := range rs {
 		ids[i] = r.ID
@@ -150,11 +195,23 @@ func fillMediaInfo(ctx context.Context, token string, rs []result) ([]result, er
 	if len(ids) == 0 {
 		return rs, nil
 	}
-	lib, err := lookup(ctx, token, ids)
+	var ovWG sync.WaitGroup
+	ovCtx, cancelOv := context.WithCancel(ctx)
+	defer cancelOv()
+	if fillOverviews && b.tmdbKey != "" {
+		ovWG.Add(1)
+		go func() {
+			defer ovWG.Done()
+			b.tmdbOverviews(ovCtx, rs)
+		}()
+	}
+	lib, err := b.lookup(ctx, token, ids)
 	if err != nil {
+		cancelOv()
+		ovWG.Wait()
 		return nil, err
 	}
-	tmdbOverviews(ctx, rs)
+	ovWG.Wait()
 	for i := range rs {
 		rs[i].MediaInfo = lib.mediaInfo(rs[i].MediaType, rs[i].ID)
 	}
@@ -201,7 +258,7 @@ const discoveryFields = `targetKind displayTitle year posterUrl backgroundUrl ov
 
 // ---- search / discover / similar ----
 
-func search(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) search(ctx context.Context, r *http.Request, token string) (any, error) {
 	pg := queryInt(r, "page", 1)
 	empty := page{Page: pg, Results: []result{}}
 	q := strings.TrimSpace(r.URL.Query().Get("query"))
@@ -211,7 +268,7 @@ func search(ctx context.Context, r *http.Request, token string) (any, error) {
 	var d struct {
 		S struct{ Movies, Series, Anime []searchItem }
 	}
-	err := gql(ctx, token, `query($q:String!){ s: searchMetadataMulti(query:$q, limit:20, language:"en"){ movies{tmdbId name year overview posterUrl} series{tmdbId name year overview posterUrl} anime{tmdbId name year overview posterUrl} } }`, map[string]any{"q": q}, &d)
+	err := b.gql(ctx, token, `query($q:String!){ s: searchMetadataMulti(query:$q, limit:20, language:"en"){ movies{tmdbId name year overview posterUrl} series{tmdbId name year overview posterUrl} anime{tmdbId name year overview posterUrl} } }`, map[string]any{"q": q}, &d)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +285,7 @@ func search(ctx context.Context, r *http.Request, token string) (any, error) {
 	add("movie", d.S.Movies)
 	add("tv", d.S.Anime)
 	add("tv", d.S.Series)
-	rs, err = fillMediaInfo(ctx, token, rs)
+	rs, err = b.fillMediaInfo(ctx, token, rs, true)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +295,7 @@ func search(ctx context.Context, r *http.Request, token string) (any, error) {
 // discover merges one page of each discoveryItems input (GraphQL input fields, e.g. `sectionId:"x"`),
 // keeping only kind ("movie"/"tv") unless it's "".
 // ponytail: kind is filtered after paging, fine for the tiny upcoming sets it's used on.
-func discover(kind string, inputs ...string) apiFunc {
+func (b *bridge) discover(kind string, inputs ...string) apiFunc {
 	q := `query($o:Int!){`
 	for i, in := range inputs {
 		q += fmt.Sprintf(` d%d: discoveryItems(input:{%s, limit:%d, offset:$o, includePublic:true}){ totalCount items{%s} }`, i, in, pageSize, discoveryFields)
@@ -251,7 +308,7 @@ func discover(kind string, inputs ...string) apiFunc {
 			Items      []discoveryItem
 			TotalCount int
 		}
-		if err := gql(ctx, token, q, map[string]any{"o": off}, &d); err != nil {
+		if err := b.gql(ctx, token, q, map[string]any{"o": off}, &d); err != nil {
 			return nil, err
 		}
 		var items []discoveryItem
@@ -270,10 +327,14 @@ func discover(kind string, inputs ...string) apiFunc {
 				rs = append(rs, it)
 			}
 		}
-		if !more {
+		if more {
+			// Ensure at least one additional page is advertised when a full page came back,
+			// even if Scryer's totalCount undercounted.
+			total = max(total, off+pageSize+1)
+		} else {
 			total = off + len(rs)
 		}
-		rs, err := fillMediaInfo(ctx, token, rs)
+		rs, err := b.fillMediaInfo(ctx, token, rs, true)
 		if err != nil {
 			return nil, err
 		}
@@ -281,14 +342,14 @@ func discover(kind string, inputs ...string) apiFunc {
 	}
 }
 
-func similar(k string) apiFunc {
+func (b *bridge) similar(k string) apiFunc {
 	return func(ctx context.Context, r *http.Request, token string) (any, error) {
 		id, err := pathInt(r, "id")
 		if err != nil {
 			return nil, err
 		}
-		if queryInt(r, "page", 1) > 1 {
-			return page{Page: queryInt(r, "page", 1), Results: []result{}}, nil
+		if pg := queryInt(r, "page", 1); pg > 1 {
+			return page{Page: pg, Results: []result{}}, nil
 		}
 		key, facet := "tmdb:movie:"+strconv.Itoa(id), "MOVIE"
 		if k == "tv" {
@@ -297,12 +358,12 @@ func similar(k string) apiFunc {
 		var d struct {
 			N struct{ Items []discoveryItem }
 		}
-		err = gql(ctx, token, `query($k:String!,$f:MediaFacetValue!){ n: discoveryNeighbors(input:{targetKey:$k, facet:$f, limit:20}){ items{`+discoveryFields+`} } }`,
+		err = b.gql(ctx, token, `query($k:String!,$f:MediaFacetValue!){ n: discoveryNeighbors(input:{targetKey:$k, facet:$f, limit:20}){ items{`+discoveryFields+`} } }`,
 			map[string]any{"k": key, "f": facet}, &d)
 		if err != nil {
 			return nil, err
 		}
-		rs, err := fillMediaInfo(ctx, token, discoveryResults(d.N.Items))
+		rs, err := b.fillMediaInfo(ctx, token, discoveryResults(d.N.Items), true)
 		if err != nil {
 			return nil, err
 		}
@@ -339,35 +400,49 @@ type metaMovie struct {
 	ExternalRatings []rating
 }
 
-func movieDetails(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) movieDetails(ctx context.Context, r *http.Request, token string) (any, error) {
 	id, err := pathInt(r, "id")
 	if err != nil {
 		return nil, err
 	}
-	extras := tmdbExtras(ctx, "movie", id)
+	extras := b.tmdbExtras(ctx, "movie", id)
 	var d struct {
 		Me *struct{ ID string }
 		M  *metaMovie
 		T  []title
-		Q  []scryerRequest
+		QP []scryerRequest
+		QA []scryerRequest
 	}
-	err = gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id}
+	err = b.gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id}
 		m: metadataMovie(input:{tmdbId:$id, language:"en"}){ name year overview posterUrl backgroundUrl tmdbReleaseDate runtimeMinutes imdbId status genresAndThemes }
 		t: titlesByExternalIds(source:"tmdb", values:$s){`+titleFields+`}
-		q: myMediaRequests(facet:MOVIE, limit:500){`+requestFields+`} }`,
+		qp: myMediaRequests(facet:MOVIE, status:PENDING, limit:1000){`+requestFields+`}
+		qa: myMediaRequests(facet:MOVIE, status:APPROVED, limit:1000){`+requestFields+`} }`,
 		map[string]any{"id": id, "s": []string{strconv.Itoa(id)}}, &d)
-	if err != nil {
+	var se *scryerError
+	if err != nil && !(errors.As(err, &se) && se.onlyOn("m")) {
 		return nil, err
 	}
 	if d.Me == nil {
 		return nil, &httpError{http.StatusUnauthorized, "invalid Scryer API key"}
 	}
+	lib := newLibrary(d.T, append(d.QP, d.QA...), hashID(d.Me.ID))
 	m := d.M
+	if m == nil {
+		t := lib.titles["movie:"+strconv.Itoa(id)]
+		if t == nil {
+			if err != nil {
+				return nil, err
+			}
+			return nil, &httpError{http.StatusNotFound, "movie not found"}
+		}
+		log.Printf("movie %d: metadata missing (%v), using library title", id, err)
+		m = &metaMovie{Name: t.Name, Year: t.Year, Overview: str(t.Overview), PosterURL: t.PosterURL, BackgroundURL: t.BackgroundURL}
+	}
 	release := str(m.TmdbReleaseDate)
 	if release == "" {
 		release = yearDate(m.Year)
 	}
-	lib := newLibrary(d.T, d.Q, hashID(d.Me.ID))
 	out := map[string]any{
 		"id": id, "title": m.Name, "originalTitle": m.Name, "overview": m.Overview,
 		"posterPath": imagePath(m.PosterURL), "backdropPath": backdropPath("movie", id, m.BackgroundURL, m.PosterURL),
@@ -375,7 +450,11 @@ func movieDetails(ctx context.Context, r *http.Request, token string) (any, erro
 		"genres": genres(m.GenresAndThemes), "mediaInfo": lib.mediaInfo("movie", id),
 		"credits": map[string]any{"cast": []any{}, "crew": []any{}},
 	}
-	maps.Copy(out, <-extras)
+	ex := <-extras
+	maps.Copy(out, ex.fields)
+	if m.Overview == "" && ex.overview != "" {
+		out["overview"] = ex.overview
+	}
 	return out, nil
 }
 
@@ -396,22 +475,24 @@ type metaSeries struct {
 
 const seriesFields = `name year firstAired overview posterUrl backgroundUrl network genresAndThemes seasons{number label}`
 
-func tvDetails(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) tvDetails(ctx context.Context, r *http.Request, token string) (any, error) {
 	id, err := pathInt(r, "id")
 	if err != nil {
 		return nil, err
 	}
-	extras := tmdbExtras(ctx, "tv", id)
+	extras := b.tmdbExtras(ctx, "tv", id)
 	var d struct {
 		Me *struct{ ID string }
 		S  *metaSeries
 		T  []title
-		Q  []scryerRequest
+		QP []scryerRequest
+		QA []scryerRequest
 	}
-	err = gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id}
+	err = b.gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id}
 		s: metadataSeries(input:{tmdbId:$id, language:"en", includeEpisodes:false}){`+seriesFields+`}
 		t: titlesByExternalIds(source:"tmdb", values:$s){`+titleFields+`}
-		q: myMediaRequests(limit:500){`+requestFields+`} }`,
+		qp: myMediaRequests(status:PENDING, limit:1000){`+requestFields+`}
+		qa: myMediaRequests(status:APPROVED, limit:1000){`+requestFields+`} }`,
 		map[string]any{"id": id, "s": []string{strconv.Itoa(id)}}, &d)
 	var se *scryerError
 	if err != nil && !(errors.As(err, &se) && se.onlyOn("s")) {
@@ -420,12 +501,15 @@ func tvDetails(ctx context.Context, r *http.Request, token string) (any, error) 
 	if d.Me == nil {
 		return nil, &httpError{http.StatusUnauthorized, "invalid Scryer API key"}
 	}
-	lib := newLibrary(d.T, d.Q, hashID(d.Me.ID))
+	lib := newLibrary(d.T, append(d.QP, d.QA...), hashID(d.Me.ID))
 	t := lib.titles["tv:"+strconv.Itoa(id)]
 	s := d.S
 	if s == nil { // metadata failed: fall back to the library title
 		if t == nil {
-			return nil, err
+			if err != nil {
+				return nil, err
+			}
+			return nil, &httpError{http.StatusNotFound, "series not found"}
 		}
 		log.Printf("tv %d: metadata failed (%v), using library title", id, err)
 		s = &metaSeries{Name: t.Name, Year: t.Year, Overview: str(t.Overview), PosterURL: t.PosterURL, BackgroundURL: t.BackgroundURL}
@@ -457,11 +541,15 @@ func tvDetails(ctx context.Context, r *http.Request, token string) (any, error) 
 		"seasons": seasons, "numberOfSeason": len(seasons), "mediaInfo": lib.mediaInfo("tv", id),
 		"credits": map[string]any{"cast": []any{}, "crew": []any{}},
 	}
-	maps.Copy(out, <-extras)
+	ex := <-extras
+	maps.Copy(out, ex.fields)
+	if s.Overview == "" && ex.overview != "" {
+		out["overview"] = ex.overview
+	}
 	return out, nil
 }
 
-func ratings(k string) apiFunc {
+func (b *bridge) ratings(k string) apiFunc {
 	return func(ctx context.Context, r *http.Request, token string) (any, error) {
 		id, err := pathInt(r, "id")
 		if err != nil {
@@ -478,8 +566,11 @@ func ratings(k string) apiFunc {
 				ExternalRatings []rating
 			}
 		}
-		if err := gql(ctx, token, `query($id:Int!){ `+field+`{ name year externalRatings{source score normalized} } }`, map[string]any{"id": id}, &d); err != nil {
+		if err := b.gql(ctx, token, `query($id:Int!){ `+field+`{ name year externalRatings{source score normalized} } }`, map[string]any{"id": id}, &d); err != nil {
 			return nil, err
+		}
+		if d.M == nil {
+			return nil, &httpError{http.StatusNotFound, "title not found"}
 		}
 		out := map[string]any{"title": d.M.Name, "year": d.M.Year}
 		if v := ratingScore(d.M.ExternalRatings, "tomatoes"); v != nil {
@@ -496,13 +587,14 @@ func ratings(k string) apiFunc {
 
 // ---- requests ----
 
-func listRequests(ctx context.Context, r *http.Request, token string) (any, error) {
-	take, skip := queryInt(r, "take", 50), queryInt(r, "skip", 0)
+func (b *bridge) listRequests(ctx context.Context, r *http.Request, token string) (any, error) {
+	take := min(queryInt(r, "take", 50), maxRequestLimit)
+	skip := queryInt(r, "skip", 0)
 	var d struct {
 		Me *struct{ ID, Username string }
 		Q  []scryerRequest
 	}
-	err := gql(ctx, token, `query($l:Int!,$o:Int!){ me{id username} q: myMediaRequests(limit:$l, offset:$o){`+requestFields+`} }`,
+	err := b.gql(ctx, token, `query($l:Int!,$o:Int!){ me{id username} q: myMediaRequests(limit:$l, offset:$o){`+requestFields+`} }`,
 		map[string]any{"l": take, "o": skip}, &d)
 	if err != nil {
 		return nil, err
@@ -525,6 +617,8 @@ func listRequests(ctx context.Context, r *http.Request, token string) (any, erro
 	if len(d.Q) == take { // Scryer has no count: advertise one more page while pages are full
 		pages++
 		total += take
+	} else if skip == 0 {
+		total = len(rows)
 	}
 	return map[string]any{
 		"pageInfo": map[string]int{"page": skip/take + 1, "pages": pages, "results": total},
@@ -532,7 +626,7 @@ func listRequests(ctx context.Context, r *http.Request, token string) (any, erro
 	}, nil
 }
 
-func createRequest(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) createRequest(ctx context.Context, r *http.Request, token string) (any, error) {
 	var body struct {
 		MediaType string `json:"mediaType"`
 		MediaID   int    `json:"mediaId"`
@@ -541,6 +635,8 @@ func createRequest(ctx context.Context, r *http.Request, token string) (any, err
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.MediaID <= 0 || (body.MediaType != "movie" && body.MediaType != "tv") {
 		return nil, &httpError{http.StatusBadRequest, "need mediaType movie|tv and mediaId"}
 	}
+	seasons := cleanSeasons(body.Seasons)
+
 	var d struct {
 		Me *struct{ ID string }
 		M  *struct {
@@ -558,7 +654,7 @@ func createRequest(ctx context.Context, r *http.Request, token string) (any, err
 	if body.MediaType == "tv" {
 		meta = `s: metadataSeries(input:{tmdbId:$id, language:"en", includeEpisodes:false}){` + seriesFields + `}`
 	}
-	err := gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id} `+meta+`
+	err := b.gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id} `+meta+`
 		t: titlesByExternalIds(source:"tmdb", values:$s){ name facet year externalIds{source value} }
 		l: libraries(permission:REQUEST){ id facet } }`, vars, &d)
 	var se *scryerError
@@ -579,7 +675,10 @@ func createRequest(ctx context.Context, r *http.Request, token string) (any, err
 	facet := "MOVIE"
 	switch {
 	case body.MediaType == "movie" && d.M != nil:
-		in["title"], in["year"], in["overview"], in["runtimeMinutes"] = d.M.Name, d.M.Year, d.M.Overview, d.M.RuntimeMinutes
+		in["title"], in["year"], in["overview"] = d.M.Name, d.M.Year, d.M.Overview
+		if d.M.RuntimeMinutes > 0 {
+			in["runtimeMinutes"] = d.M.RuntimeMinutes
+		}
 	case body.MediaType == "tv" && d.S != nil:
 		in["title"], in["year"], in["overview"] = d.S.Name, d.S.Year, d.S.Overview
 		facet = "SERIES"
@@ -606,14 +705,18 @@ func createRequest(ctx context.Context, r *http.Request, token string) (any, err
 	if in["libraryId"] == nil {
 		return nil, &httpError{http.StatusForbidden, "no " + facet + " library you can request in (accounts with Manage Titles can't request)"}
 	}
-	if body.MediaType == "tv" && len(body.Seasons) > 0 {
+	reqSeasons := []season{}
+	if body.MediaType == "tv" && len(seasons) > 0 {
 		// Scryer drops the selection unless the monitor type is ADVANCED.
 		in["requestedMonitorType"] = "ADVANCED"
-		in["requestedMonitorSelection"] = map[string]any{"seasonNumbers": body.Seasons}
+		in["requestedMonitorSelection"] = map[string]any{"seasonNumbers": seasons}
+		for _, n := range seasons {
+			reqSeasons = append(reqSeasons, season{ID: n, SeasonNumber: n, Status: 1})
+		}
 	}
 
 	reqID := "dry-run"
-	if dryRun {
+	if b.dryRun {
 		var p struct {
 			P struct {
 				Outcome         string
@@ -621,27 +724,27 @@ func createRequest(ctx context.Context, r *http.Request, token string) (any, err
 				FallbackReason  *string
 			}
 		}
-		if err := gql(ctx, token, `query($in:SubmitMediaRequestInput!){ p: previewMyRequestDecision(input:$in){ outcome metadataPartial fallbackReason } }`, map[string]any{"in": in}, &p); err != nil {
+		if err := b.gql(ctx, token, `query($in:SubmitMediaRequestInput!){ p: previewMyRequestDecision(input:$in){ outcome metadataPartial fallbackReason } }`, map[string]any{"in": in}, &p); err != nil {
 			return nil, err
 		}
 		log.Printf("DRY RUN request %s %d %v: outcome=%s metadataPartial=%v", facet, body.MediaID, in["title"], p.P.Outcome, p.P.MetadataPartial)
 	} else {
 		var m struct{ R struct{ RequestID string } }
-		if err := gql(ctx, token, `mutation($in:SubmitMediaRequestInput!){ r: submitMediaRequest(input:$in){ requestId } }`, map[string]any{"in": in}, &m); err != nil {
+		if err := b.gql(ctx, token, `mutation($in:SubmitMediaRequestInput!){ r: submitMediaRequest(input:$in){ requestId } }`, map[string]any{"in": in}, &m); err != nil {
 			return nil, err
 		}
 		reqID = m.R.RequestID
 		log.Printf("request %s %d %v: %s", facet, body.MediaID, in["title"], reqID)
 	}
 	return withStatus{http.StatusCreated, mediaRequest{
-		ID: hashID(reqID), Status: 1, Type: body.MediaType, Seasons: []season{},
+		ID: hashID(reqID), Status: 1, Type: body.MediaType, Seasons: reqSeasons,
 		RequestedBy: seerrUser{ID: hashID(d.Me.ID)},
 		Media:       &mediaInfo{ID: body.MediaID, TmdbID: body.MediaID, MediaType: body.MediaType, Requests: []mediaRequest{}},
 	}}, nil
 }
 
 // updateRequest replaces the seasons of a pending TV request. Wholphin sends the full new set.
-func updateRequest(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) updateRequest(ctx context.Context, r *http.Request, token string) (any, error) {
 	id, err := pathInt(r, "id")
 	if err != nil {
 		return nil, err
@@ -649,7 +752,11 @@ func updateRequest(ctx context.Context, r *http.Request, token string) (any, err
 	var body struct {
 		Seasons []int `json:"seasons"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Seasons) == 0 {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		return nil, &httpError{http.StatusBadRequest, "need at least one season"}
+	}
+	seasons := cleanSeasons(body.Seasons)
+	if len(seasons) == 0 {
 		return nil, &httpError{http.StatusBadRequest, "need at least one season"}
 	}
 	var d struct {
@@ -659,7 +766,7 @@ func updateRequest(ctx context.Context, r *http.Request, token string) (any, err
 			RequestedQualityProfileID *string
 		}
 	}
-	if err := gql(ctx, token, `{ me{id} q: myMediaRequests(status:PENDING, limit:1000){ `+requestFields+` requestedQualityProfileId } }`, nil, &d); err != nil {
+	if err := b.gql(ctx, token, `{ me{id} q: myMediaRequests(status:PENDING, limit:1000){ `+requestFields+` requestedQualityProfileId } }`, nil, &d); err != nil {
 		return nil, err
 	}
 	if d.Me == nil {
@@ -678,18 +785,18 @@ func updateRequest(ctx context.Context, r *http.Request, token string) (any, err
 		in := map[string]any{
 			"requestId": q.ID, "requestedQualityProfileId": *q.RequestedQualityProfileID, // required, so resend the current one
 			"requestedMonitorType":      "ADVANCED",
-			"requestedMonitorSelection": monitorSelection{body.Seasons},
+			"requestedMonitorSelection": monitorSelection{seasons},
 		}
 		out := q.scryerRequest
-		if dryRun {
-			log.Printf("DRY RUN update request %s %q: seasons %v", q.ID, q.Title, body.Seasons)
-			out.Selection = &monitorSelection{body.Seasons}
+		if b.dryRun {
+			log.Printf("DRY RUN update request %s %q: seasons %v", q.ID, q.Title, seasons)
+			out.Selection = &monitorSelection{seasons}
 		} else {
 			var m struct{ U scryerRequest }
-			if err := gql(ctx, token, `mutation($in:UpdateMediaRequestInput!){ u: updateMyMediaRequest(input:$in){ `+requestFields+` } }`, map[string]any{"in": in}, &m); err != nil {
+			if err := b.gql(ctx, token, `mutation($in:UpdateMediaRequestInput!){ u: updateMyMediaRequest(input:$in){ `+requestFields+` } }`, map[string]any{"in": in}, &m); err != nil {
 				return nil, err
 			}
-			log.Printf("updated request %s %q: seasons %v", q.ID, q.Title, body.Seasons)
+			log.Printf("updated request %s %q: seasons %v", q.ID, q.Title, seasons)
 			out = m.U
 		}
 		return newLibrary(nil, nil, hashID(d.Me.ID)).toRequest(out, tmdbOf(out.ExternalIDs)), nil
@@ -697,18 +804,22 @@ func updateRequest(ctx context.Context, r *http.Request, token string) (any, err
 	return nil, &httpError{http.StatusNotFound, "no pending request with that id"}
 }
 
-func deleteRequest(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) deleteRequest(ctx context.Context, r *http.Request, token string) (any, error) {
 	id, err := pathInt(r, "id")
 	if err != nil {
 		return nil, err
 	}
-	var d struct{ Q []struct{ ID string } }
-	if err := gql(ctx, token, `{ q: myMediaRequests(status:PENDING, limit:1000){ id } }`, nil, &d); err != nil {
+	var d struct{ Q []struct{ ID, Title string } }
+	if err := b.gql(ctx, token, `{ q: myMediaRequests(status:PENDING, limit:1000){ id title } }`, nil, &d); err != nil {
 		return nil, err
 	}
 	for _, q := range d.Q {
 		if hashID(q.ID) == id {
-			if err := gql(ctx, token, `mutation($id:ID!){ c: cancelMyMediaRequest(requestId:$id){ requestId } }`, map[string]any{"id": q.ID}, nil); err != nil {
+			if b.dryRun {
+				log.Printf("DRY RUN cancel request %s %q", q.ID, q.Title)
+				return withStatus{http.StatusNoContent, nil}, nil
+			}
+			if err := b.gql(ctx, token, `mutation($id:ID!){ c: cancelMyMediaRequest(requestId:$id){ requestId } }`, map[string]any{"id": q.ID}, nil); err != nil {
 				return nil, err
 			}
 			log.Printf("canceled request %s", q.ID)
@@ -720,14 +831,14 @@ func deleteRequest(ctx context.Context, r *http.Request, token string) (any, err
 
 // ---- images ----
 
-func imageProxy(w http.ResponseWriter, r *http.Request) {
+func (b *bridge) imageProxy(w http.ResponseWriter, r *http.Request) {
 	exists := func(path string) bool {
-		return cached("scryer:"+path, func() (string, bool) {
-			req, err := http.NewRequestWithContext(r.Context(), http.MethodHead, scryerURL+path, nil)
+		return cached(r.Context(), b.cache, "scryer:"+path, func() (string, bool) {
+			req, err := http.NewRequestWithContext(r.Context(), http.MethodHead, b.scryerURL+path, nil)
 			if err != nil {
 				return "", false
 			}
-			resp, err := client.Do(req)
+			resp, err := b.client.Do(req)
 			if err != nil {
 				return "", false
 			}
@@ -741,7 +852,7 @@ func imageProxy(w http.ResponseWriter, r *http.Request) {
 			return "", false // don't remember outages
 		}) != ""
 	}
-	u := imageRedirect(r.PathValue("size"), r.PathValue("hash"), exists, tmdbBackdrop(r.Context()))
+	u := imageRedirect(b.scryerPublicURL, r.PathValue("size"), r.PathValue("hash"), exists, b.tmdbBackdrop(r.Context()))
 	if u == "" {
 		http.NotFound(w, r)
 		return
@@ -749,32 +860,124 @@ func imageProxy(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, u, http.StatusFound)
 }
 
-const cacheTTL = 7 * 24 * time.Hour
+// ---- bounded TTL cache with singleflight ----
 
 type cacheEntry struct {
 	v     any
 	until time.Time
 }
 
-// ponytail: in-memory and never pruned. Entries are per title, so it stays small; lost on restart.
-var cache = struct {
-	sync.Mutex
-	m map[string]cacheEntry
-}{m: map[string]cacheEntry{}}
+type cacheFlight struct {
+	done     chan struct{}
+	v        any
+	ok       bool
+	canceled bool
+}
 
-// cached returns f's value for key, remembering it for cacheTTL when f says it's definitive.
-func cached[T any](key string, f func() (v T, ok bool)) T {
-	cache.Lock()
-	e, hit := cache.m[key]
-	cache.Unlock()
-	if hit && time.Now().Before(e.until) {
-		return e.v.(T)
+type ttlCache struct {
+	mu       sync.Mutex
+	ttl      time.Duration
+	maxSize  int
+	m        map[string]cacheEntry
+	inflight map[string]*cacheFlight
+}
+
+func newTTLCache(ttl time.Duration, maxSize int) *ttlCache {
+	return &ttlCache{
+		ttl:      ttl,
+		maxSize:  maxSize,
+		m:        map[string]cacheEntry{},
+		inflight: map[string]*cacheFlight{},
 	}
-	v, ok := f()
-	if ok {
-		cache.Lock()
-		cache.m[key] = cacheEntry{v, time.Now().Add(cacheTTL)}
-		cache.Unlock()
+}
+
+func (c *ttlCache) set(key string, v any) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.storeLocked(key, v, now)
+}
+
+func (c *ttlCache) storeLocked(key string, v any, now time.Time) {
+	if _, exists := c.m[key]; !exists && c.maxSize > 0 && len(c.m) >= c.maxSize {
+		for k, e := range c.m {
+			if !now.Before(e.until) {
+				delete(c.m, k)
+			}
+		}
+		// Still full after sweeping expired entries: evict the earliest-expiring key.
+		if len(c.m) >= c.maxSize {
+			var oldestKey string
+			var oldest time.Time
+			for k, e := range c.m {
+				if oldestKey == "" || e.until.Before(oldest) {
+					oldestKey, oldest = k, e.until
+				}
+			}
+			if oldestKey != "" {
+				delete(c.m, oldestKey)
+			}
+		}
 	}
-	return v
+	c.m[key] = cacheEntry{v: v, until: now.Add(c.ttl)}
+}
+
+// cached returns f's value for key, deduplicating concurrent misses and remembering
+// definitive answers for c.ttl.
+func cached[T any](ctx context.Context, c *ttlCache, key string, f func() (v T, ok bool)) T {
+	for {
+		now := time.Now()
+		c.mu.Lock()
+		if e, hit := c.m[key]; hit {
+			if now.Before(e.until) {
+				c.mu.Unlock()
+				return e.v.(T)
+			}
+			delete(c.m, key)
+		}
+		if fl, busy := c.inflight[key]; busy {
+			c.mu.Unlock()
+			select {
+			case <-fl.done:
+				if fl.ok || !fl.canceled {
+					if fl.v == nil {
+						var zero T
+						return zero
+					}
+					return fl.v.(T)
+				}
+				if ctx.Err() != nil {
+					var zero T
+					return zero
+				}
+				// Previous caller was canceled; retry with our own context.
+				continue
+			case <-ctx.Done():
+				var zero T
+				return zero
+			}
+		}
+		fl := &cacheFlight{done: make(chan struct{})}
+		c.inflight[key] = fl
+		c.mu.Unlock()
+
+		var v T
+		var ok bool
+		func() {
+			defer func() {
+				c.mu.Lock()
+				fl.v, fl.ok = v, ok
+				if ok {
+					c.storeLocked(key, v, time.Now())
+				} else if ctx.Err() != nil {
+					fl.canceled = true
+				}
+				delete(c.inflight, key)
+				close(fl.done)
+				c.mu.Unlock()
+			}()
+			v, ok = f()
+		}()
+		return v
+	}
 }

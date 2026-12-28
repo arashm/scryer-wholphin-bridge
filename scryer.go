@@ -6,11 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
-	"time"
 )
-
-var client = &http.Client{Timeout: 30 * time.Second}
 
 type gqlErr struct {
 	Message    string `json:"message"`
@@ -34,46 +32,48 @@ func (e *scryerError) Error() string {
 }
 
 func (e *scryerError) status() int {
-	switch e.errs[0].Extensions.Code {
-	case "AUTHENTICATION_REQUIRED":
-		return http.StatusUnauthorized
-	case "UNAUTHORIZED":
-		return http.StatusForbidden
-	case "NOT_FOUND":
-		return http.StatusNotFound
+	code := http.StatusBadGateway
+	for _, x := range e.errs {
+		switch x.Extensions.Code {
+		case "AUTHENTICATION_REQUIRED":
+			return http.StatusUnauthorized
+		case "UNAUTHORIZED":
+			code = http.StatusForbidden
+		case "NOT_FOUND":
+			if code == http.StatusBadGateway {
+				code = http.StatusNotFound
+			}
+		}
 	}
-	return http.StatusBadGateway
+	return code
 }
 
 // onlyOn reports whether every error is on one of the given top-level aliases.
 func (e *scryerError) onlyOn(aliases ...string) bool {
+	if len(e.errs) == 0 {
+		return false
+	}
 	for _, x := range e.errs {
-		if len(x.Path) == 0 || !contains(aliases, fmt.Sprint(x.Path[0])) {
+		if len(x.Path) == 0 || !slices.Contains(aliases, fmt.Sprint(x.Path[0])) {
 			return false
 		}
 	}
 	return true
 }
 
-func contains(xs []string, s string) bool {
-	for _, x := range xs {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
-
 // gql runs one GraphQL document against Scryer with the caller's API key.
-func gql(ctx context.Context, token, query string, vars map[string]any, out any) error {
-	body, _ := json.Marshal(map[string]any{"query": query, "variables": vars})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, scryerURL+"/graphql", bytes.NewReader(body))
+func (b *bridge) gql(ctx context.Context, token, query string, vars map[string]any, out any) error {
+	body, err := json.Marshal(map[string]any{"query": query, "variables": vars})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.scryerURL+"/graphql", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := client.Do(req)
+	resp, err := b.client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -92,6 +92,15 @@ func gql(ctx context.Context, token, query string, vars map[string]any, out any)
 	}
 	if len(r.Errors) > 0 {
 		return &scryerError{r.Errors}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			return &httpError{http.StatusUnauthorized, "scryer: HTTP 401"}
+		case http.StatusForbidden:
+			return &httpError{http.StatusForbidden, "scryer: HTTP 403"}
+		}
+		return fmt.Errorf("scryer: HTTP %d", resp.StatusCode)
 	}
 	return nil
 }

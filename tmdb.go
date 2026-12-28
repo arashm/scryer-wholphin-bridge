@@ -8,7 +8,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -17,25 +16,30 @@ import (
 	"sync/atomic"
 )
 
-// tmdbKey is optional. Scryer has no person data, so actor pages need TMDB.
-// Either a v3 API key or a v4 read access token works.
-var tmdbKey = os.Getenv("TMDB_API_KEY")
+func (b *bridge) acquireTMDB(ctx context.Context) error {
+	select {
+	case b.tmdbSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
-func tmdbGet(ctx context.Context, path string, out any) error {
+func (b *bridge) tmdbGet(ctx context.Context, path string, out any) error {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.themoviedb.org/3"+path+sep+"language=en-US", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.tmdbBaseURL+path+sep+"language=en-US", nil)
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(tmdbKey, "eyJ") { // v4 tokens are JWTs
-		req.Header.Set("Authorization", "Bearer "+tmdbKey)
+	if strings.HasPrefix(b.tmdbKey, "eyJ") { // v4 tokens are JWTs
+		req.Header.Set("Authorization", "Bearer "+b.tmdbKey)
 	} else {
-		req.URL.RawQuery += "&api_key=" + url.QueryEscape(tmdbKey)
+		req.URL.RawQuery += "&api_key=" + url.QueryEscape(b.tmdbKey)
 	}
-	resp, err := client.Do(req)
+	resp, err := b.client.Do(req)
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {
@@ -82,21 +86,31 @@ func creditResults(cs []tmdbCredit) []result {
 	return out
 }
 
-func personCredits(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) personCredits(ctx context.Context, r *http.Request, token string) (any, error) {
 	id, err := pathInt(r, "id")
 	if err != nil {
 		return nil, err
 	}
 	empty := map[string]any{"id": id, "cast": []result{}, "crew": []result{}}
-	if tmdbKey == "" {
+	if b.tmdbKey == "" {
+		if err := b.verifyAuth(ctx, token); err != nil {
+			return nil, err
+		}
 		return empty, nil
 	}
 	var d struct{ Cast, Crew []tmdbCredit }
-	if err := tmdbGet(ctx, "/person/"+strconv.Itoa(id)+"/combined_credits", &d); err != nil {
+	if err := b.tmdbGet(ctx, "/person/"+strconv.Itoa(id)+"/combined_credits", &d); err != nil {
 		return nil, err
 	}
 	cast, crew := creditResults(d.Cast), creditResults(d.Crew)
-	all, err := fillMediaInfo(ctx, token, append(cast, crew...)) // one Scryer lookup for both
+	if len(cast) == 0 && len(crew) == 0 {
+		if err := b.verifyAuth(ctx, token); err != nil {
+			return nil, err
+		}
+		return empty, nil
+	}
+	// Credits already come from TMDB, so skip redundant overview lookups.
+	all, err := b.fillMediaInfo(ctx, token, append(cast, crew...), false) // one Scryer lookup for both
 	if err != nil {
 		return nil, err
 	}
@@ -104,8 +118,8 @@ func personCredits(ctx context.Context, r *http.Request, token string) (any, err
 }
 
 var (
-	tmdbSizeRe = regexp.MustCompile(`^(original|[wh][0-9]+|w[0-9]+_and_h[0-9]+_multi_faces)$`)
-	tmdbFileRe = regexp.MustCompile(`^[A-Za-z0-9]+\.(jpg|png|svg)$`)
+	tmdbSizeRe = regexp.MustCompile(`^(original|[wh][0-9]+|w[0-9]+_and_h[0-9]+_(multi_faces|bestv2|face))$`)
+	tmdbFileRe = regexp.MustCompile(`^[A-Za-z0-9_-]+\.(jpg|png|svg)$`)
 )
 
 // tmdbImage redirects TMDB image paths (from person credits) to TMDB's image CDN.
@@ -122,18 +136,27 @@ func tmdbImage(w http.ResponseWriter, r *http.Request) {
 // overview and often the backdrop; one request gets both, remembered for a week.
 type tmdbBasics struct{ Overview, Backdrop string }
 
-func tmdbTitle(ctx context.Context, kind string, id int) tmdbBasics {
-	if tmdbKey == "" {
+func sanitizeTMDBBackdrop(p string) string {
+	if tmdbFileRe.MatchString(strings.TrimPrefix(p, "/")) {
+		return p
+	}
+	return ""
+}
+
+func (b *bridge) tmdbTitle(ctx context.Context, kind string, id int) tmdbBasics {
+	if b.tmdbKey == "" {
 		return tmdbBasics{}
 	}
-	return cached("tmdb:"+kind+":"+strconv.Itoa(id), func() (tmdbBasics, bool) {
-		tmdbSem <- struct{}{}
-		defer func() { <-tmdbSem }()
+	return cached(ctx, b.cache, "tmdb:"+kind+":"+strconv.Itoa(id), func() (tmdbBasics, bool) {
+		if err := b.acquireTMDB(ctx); err != nil {
+			return tmdbBasics{}, false
+		}
+		defer func() { <-b.tmdbSem }()
 		var d struct {
 			Overview     string
 			BackdropPath string `json:"backdrop_path"`
 		}
-		err := tmdbGet(ctx, "/"+kind+"/"+strconv.Itoa(id), &d)
+		err := b.tmdbGet(ctx, "/"+kind+"/"+strconv.Itoa(id), &d)
 		var he *httpError
 		if errors.As(err, &he) && he.code == http.StatusNotFound {
 			return tmdbBasics{}, true
@@ -141,31 +164,27 @@ func tmdbTitle(ctx context.Context, kind string, id int) tmdbBasics {
 		if err != nil {
 			return tmdbBasics{}, false
 		}
-		if !tmdbFileRe.MatchString(strings.TrimPrefix(d.BackdropPath, "/")) {
-			d.BackdropPath = ""
-		}
-		return tmdbBasics{d.Overview, d.BackdropPath}, true
+		return tmdbBasics{d.Overview, sanitizeTMDBBackdrop(d.BackdropPath)}, true
 	})
 }
 
-// tmdbSem caps parallel TMDB lookups; a Discover page asks for a few rows of 20 at once.
-// ponytail: fixed cap of 8, well under TMDB's ~40 requests/second.
-var tmdbSem = make(chan struct{}, 8)
-
 // tmdbBackdrop looks up a title's backdrop file on TMDB, or "" without a key or backdrop.
-func tmdbBackdrop(ctx context.Context) func(kind string, id int) string {
-	return func(kind string, id int) string { return tmdbTitle(ctx, kind, id).Backdrop }
+func (b *bridge) tmdbBackdrop(ctx context.Context) func(kind string, id int) string {
+	return func(kind string, id int) string { return b.tmdbTitle(ctx, kind, id).Backdrop }
 }
 
 // tmdbOverviews fills empty overviews, which Wholphin shows in the Discover header.
-func tmdbOverviews(ctx context.Context, rs []result) {
+func (b *bridge) tmdbOverviews(ctx context.Context, rs []result) {
+	if b.tmdbKey == "" {
+		return
+	}
 	var wg sync.WaitGroup
 	for i := range rs {
-		if rs[i].Overview == "" && tmdbKey != "" {
+		if rs[i].Overview == "" {
 			wg.Add(1)
 			go func(r *result) {
 				defer wg.Done()
-				r.Overview = tmdbTitle(ctx, r.MediaType, r.ID).Overview
+				r.Overview = b.tmdbTitle(ctx, r.MediaType, r.ID).Overview
 			}(&rs[i])
 		}
 	}
@@ -207,17 +226,36 @@ type tmdbRelease struct {
 	} `json:"release_dates"`
 }
 
-// tmdbExtras fetches the details-page fields Scryer lacks: cast and crew, trailers, age ratings
-// (movies), tagline and episode runtime (TV). It runs alongside the Scryer query, and its
-// result is merged into the response. nil without a key or on error, so the page still loads.
-func tmdbExtras(ctx context.Context, kind string, id int) <-chan map[string]any {
-	ch := make(chan map[string]any, 1)
-	if tmdbKey == "" {
-		ch <- nil
+// tmdbContentRating is a country's entry in TMDB TV content_ratings, which Seerr passes as "contentRatings".
+type tmdbContentRating struct {
+	Country string `json:"iso_3166_1"`
+	Rating  string `json:"rating"`
+}
+
+type tmdbExtraResult struct {
+	fields   map[string]any
+	overview string
+}
+
+// tmdbExtras fetches the details-page fields Scryer lacks: cast and crew, trailers, age ratings,
+// tagline and episode runtime (TV). It runs alongside the Scryer query, and its result is merged
+// into the response. Also populates the basics cache so the subsequent backdrop request avoids
+// another TMDB call. Empty without a key or on error, so the page still loads.
+func (b *bridge) tmdbExtras(ctx context.Context, kind string, id int) <-chan tmdbExtraResult {
+	ch := make(chan tmdbExtraResult, 1)
+	if b.tmdbKey == "" {
+		ch <- tmdbExtraResult{}
 		return ch
 	}
 	go func() {
+		if err := b.acquireTMDB(ctx); err != nil {
+			ch <- tmdbExtraResult{}
+			return
+		}
+		defer func() { <-b.tmdbSem }()
 		var d struct {
+			Overview       string
+			BackdropPath   string `json:"backdrop_path"`
 			Tagline        string
 			EpisodeRunTime []int `json:"episode_run_time"`
 			LastEpisode    *struct {
@@ -227,17 +265,22 @@ func tmdbExtras(ctx context.Context, kind string, id int) <-chan map[string]any 
 			Videos  struct {
 				Results []struct{ Key, Name, Site, Type string }
 			}
-			ReleaseDates struct{ Results []tmdbRelease } `json:"release_dates"`
+			ReleaseDates   struct{ Results []tmdbRelease }       `json:"release_dates"`
+			ContentRatings struct{ Results []tmdbContentRating } `json:"content_ratings"`
 		}
-		appendTo := "credits,videos"
+		appendTo := "credits,videos,content_ratings"
 		if kind == "movie" {
-			appendTo += ",release_dates"
+			appendTo = "credits,videos,release_dates"
 		}
-		if err := tmdbGet(ctx, "/"+kind+"/"+strconv.Itoa(id)+"?append_to_response="+appendTo, &d); err != nil {
+		if err := b.tmdbGet(ctx, "/"+kind+"/"+strconv.Itoa(id)+"?append_to_response="+appendTo, &d); err != nil {
 			log.Printf("tmdb %s %d: %v", kind, id, err)
-			ch <- nil
+			ch <- tmdbExtraResult{}
 			return
 		}
+		b.cache.set("tmdb:"+kind+":"+strconv.Itoa(id), tmdbBasics{
+			Overview: d.Overview,
+			Backdrop: sanitizeTMDBBackdrop(d.BackdropPath),
+		})
 		videos := []map[string]string{}
 		for _, v := range d.Videos.Results {
 			if v.Site == "YouTube" && v.Type == "Trailer" { // Wholphin only shows trailers
@@ -272,9 +315,19 @@ func tmdbExtras(ctx context.Context, kind string, id int) <-chan map[string]any 
 			if len(rt) == 0 && d.LastEpisode != nil && d.LastEpisode.Runtime > 0 { // TMDB leaves it empty for most newer shows
 				rt = []int{d.LastEpisode.Runtime}
 			}
+			if rt == nil {
+				rt = []int{}
+			}
 			out["episodeRunTime"] = rt
+			crs := []tmdbContentRating{}
+			for _, r := range d.ContentRatings.Results {
+				if r.Rating != "" {
+					crs = append(crs, r)
+				}
+			}
+			out["contentRatings"] = map[string]any{"results": crs}
 		}
-		ch <- out
+		ch <- tmdbExtraResult{fields: out, overview: d.Overview}
 	}()
 	return ch
 }
@@ -282,7 +335,8 @@ func tmdbExtras(ctx context.Context, kind string, id int) <-chan map[string]any 
 // seerrToTMDB maps Seerr's discover filters to TMDB's. Any of them set makes the grid come
 // from TMDB, since Scryer's discovery can't filter by them.
 var seerrToTMDB = map[string]string{
-	"genre": "with_genres", "studio": "with_companies", "network": "with_networks",
+	"language": "with_original_language",
+	"genre":    "with_genres", "studio": "with_companies", "network": "with_networks",
 	"keywords": "with_keywords", "excludeKeywords": "without_keywords",
 	"primaryReleaseDateGte": "primary_release_date.gte", "primaryReleaseDateLte": "primary_release_date.lte",
 	"firstAirDateGte": "first_air_date.gte", "firstAirDateLte": "first_air_date.lte",
@@ -295,23 +349,28 @@ var seerrToTMDB = map[string]string{
 
 // tmdbDiscover serves a filtered or re-sorted Discover grid from TMDB, with library status
 // from Scryer. Unfiltered grids (and everything without a key) stay on Scryer's lists.
-func tmdbDiscover(kind string, scryer apiFunc) apiFunc {
+func (b *bridge) tmdbDiscover(kind string, scryer apiFunc) apiFunc {
 	return func(ctx context.Context, r *http.Request, token string) (any, error) {
 		q, v := r.URL.Query(), url.Values{}
 		for s, t := range seerrToTMDB {
 			if x := q.Get(s); x != "" {
+				// Wholphin joins multiple watch providers with commas, which TMDB treats as AND.
+				// Seerr's spec uses '|' (OR) so selecting multiple services matches any of them.
+				if t == "with_watch_providers" {
+					x = strings.ReplaceAll(x, ",", "|")
+				}
 				v.Set(t, x)
 			}
 		}
 		sort := q.Get("sortBy")
-		if tmdbKey == "" || (len(v) == 0 && (sort == "" || sort == "popularity.desc")) {
+		if b.tmdbKey == "" || (len(v) == 0 && (sort == "" || sort == "popularity.desc")) {
 			return scryer(ctx, r, token)
 		}
 		if v.Get("vote_average.gte") != "" && v.Get("vote_count.gte") == "" {
 			v.Set("vote_count.gte", "50") // or titles with a single 10/10 vote pass every rating filter
 		}
 		if kind == "tv" {
-			sort = strings.Replace(sort, "original_title", "original_name", 1) // Wholphin sends the movie key for TV
+			sort = strings.Replace(sort, "original_title", "original_name", 1) // older Wholphin builds sent the movie key for TV
 		}
 		if sort != "" {
 			v.Set("sort_by", sort)
@@ -324,36 +383,45 @@ func tmdbDiscover(kind string, scryer apiFunc) apiFunc {
 				v.Set(t, x)
 			}
 		}
+		if v.Get("with_watch_providers") != "" && !regionRe.MatchString(v.Get("watch_region")) {
+			v.Set("watch_region", "US")
+		}
+		if (v.Get("certification") != "" || v.Get("certification.gte") != "" || v.Get("certification.lte") != "") && !regionRe.MatchString(v.Get("certification_country")) {
+			v.Set("certification_country", "US")
+		}
 		pg := queryInt(r, "page", 1)
 		v.Set("page", strconv.Itoa(pg))
-		return tmdbPage(ctx, token, kind, "/discover/"+kind+"?"+v.Encode(), pg)
+		return b.tmdbPage(ctx, token, kind, "/discover/"+kind+"?"+v.Encode(), pg)
 	}
 }
 
 // recommendations is TMDB's "viewers also liked" list; Similar stays on Scryer's neighbors.
 // Without a key it's empty, so Wholphin hides the row instead of repeating Similar.
-func recommendations(kind string) apiFunc {
+func (b *bridge) recommendations(kind string) apiFunc {
 	return func(ctx context.Context, r *http.Request, token string) (any, error) {
 		id, err := pathInt(r, "id")
 		if err != nil {
 			return nil, err
 		}
 		pg := queryInt(r, "page", 1)
-		if tmdbKey == "" {
+		if b.tmdbKey == "" {
+			if err := b.verifyAuth(ctx, token); err != nil {
+				return nil, err
+			}
 			return page{Page: pg, Results: []result{}}, nil
 		}
-		return tmdbPage(ctx, token, kind, "/"+kind+"/"+strconv.Itoa(id)+"/recommendations?page="+strconv.Itoa(pg), pg)
+		return b.tmdbPage(ctx, token, kind, "/"+kind+"/"+strconv.Itoa(id)+"/recommendations?page="+strconv.Itoa(pg), pg)
 	}
 }
 
 // tmdbPage turns one page of a TMDB title list into a Seerr page with library status from Scryer.
-func tmdbPage(ctx context.Context, token, kind, path string, pg int) (any, error) {
+func (b *bridge) tmdbPage(ctx context.Context, token, kind, path string, pg int) (any, error) {
 	var d struct {
 		TotalPages   int `json:"total_pages"`
 		TotalResults int `json:"total_results"`
 		Results      []tmdbCredit
 	}
-	if err := tmdbGet(ctx, path, &d); err != nil {
+	if err := b.tmdbGet(ctx, path, &d); err != nil {
 		return nil, err
 	}
 	for i := range d.Results {
@@ -361,9 +429,18 @@ func tmdbPage(ctx context.Context, token, kind, path string, pg int) (any, error
 			d.Results[i].MediaType = kind
 		}
 	}
-	rs, err := fillMediaInfo(ctx, token, creditResults(d.Results))
-	if err != nil {
-		return nil, err
+	rs := creditResults(d.Results)
+	if len(rs) == 0 {
+		if err := b.verifyAuth(ctx, token); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		// Results already come from TMDB, so skip redundant overview lookups.
+		rs, err = b.fillMediaInfo(ctx, token, rs, false)
+		if err != nil {
+			return nil, err
+		}
 	}
 	pages := min(d.TotalPages, 500) // TMDB serves no page past 500
 	return page{Page: pg, TotalPages: pages, TotalResults: min(d.TotalResults, pages*pageSize), Results: rs}, nil
@@ -377,19 +454,22 @@ type genreSlide struct {
 
 // genreSlider lists TMDB's genres, each with backdrops of its most popular titles, for the
 // Discover genre rows and the genre filter. Remembered for a week.
-func genreSlider(kind string) apiFunc {
+func (b *bridge) genreSlider(kind string) apiFunc {
 	return func(ctx context.Context, r *http.Request, token string) (any, error) {
-		if tmdbKey == "" {
+		if err := b.verifyAuth(ctx, token); err != nil {
+			return nil, err
+		}
+		if b.tmdbKey == "" {
 			return []genreSlide{}, nil
 		}
-		gs := cached("tmdb:genres:"+kind, func() ([]genreSlide, bool) {
+		gs := cached(ctx, b.cache, "tmdb:genres:"+kind, func() ([]genreSlide, bool) {
 			var d struct {
 				Genres []struct {
 					ID   int
 					Name string
 				}
 			}
-			if err := tmdbGet(ctx, "/genre/"+kind+"/list", &d); err != nil {
+			if err := b.tmdbGet(ctx, "/genre/"+kind+"/list", &d); err != nil {
 				log.Printf("tmdb genres %s: %v", kind, err)
 				return nil, false
 			}
@@ -401,19 +481,22 @@ func genreSlider(kind string) apiFunc {
 				wg.Add(1)
 				go func(s *genreSlide) {
 					defer wg.Done()
-					tmdbSem <- struct{}{}
-					defer func() { <-tmdbSem }()
+					if err := b.acquireTMDB(ctx); err != nil {
+						failed.Store(true)
+						return
+					}
+					defer func() { <-b.tmdbSem }()
 					var p struct {
 						Results []struct {
 							BackdropPath string `json:"backdrop_path"`
 						}
 					}
-					if err := tmdbGet(ctx, "/discover/"+kind+"?sort_by=popularity.desc&with_genres="+strconv.Itoa(s.ID), &p); err != nil {
+					if err := b.tmdbGet(ctx, "/discover/"+kind+"?sort_by=popularity.desc&with_genres="+strconv.Itoa(s.ID), &p); err != nil {
 						failed.Store(true) // keep what loaded, but try again next time
 						return
 					}
 					for _, x := range p.Results {
-						if len(s.Backdrops) < 4 && tmdbFileRe.MatchString(strings.TrimPrefix(x.BackdropPath, "/")) {
+						if len(s.Backdrops) < 4 && sanitizeTMDBBackdrop(x.BackdropPath) != "" {
 							s.Backdrops = append(s.Backdrops, x.BackdropPath)
 						}
 					}
@@ -439,7 +522,10 @@ type watchProvider struct {
 var regionRe = regexp.MustCompile(`^[A-Z]{2}$`)
 
 // watchProviders lists the streaming services of a region, for the Studios filter. Remembered for a week.
-func watchProviders(ctx context.Context, r *http.Request, token string) (any, error) {
+func (b *bridge) watchProviders(ctx context.Context, r *http.Request, token string) (any, error) {
+	if err := b.verifyAuth(ctx, token); err != nil {
+		return nil, err
+	}
 	kind, region := "movie", r.URL.Query().Get("watchRegion")
 	if r.PathValue("kind") == "tv" {
 		kind = "tv"
@@ -447,10 +533,10 @@ func watchProviders(ctx context.Context, r *http.Request, token string) (any, er
 	if !regionRe.MatchString(region) {
 		region = "US"
 	}
-	if tmdbKey == "" {
+	if b.tmdbKey == "" {
 		return []watchProvider{}, nil
 	}
-	ps := cached("tmdb:providers:"+kind+":"+region, func() ([]watchProvider, bool) {
+	ps := cached(ctx, b.cache, "tmdb:providers:"+kind+":"+region, func() ([]watchProvider, bool) {
 		var d struct {
 			Results []struct {
 				ID         int            `json:"provider_id"`
@@ -459,7 +545,7 @@ func watchProviders(ctx context.Context, r *http.Request, token string) (any, er
 				Priorities map[string]int `json:"display_priorities"`
 			}
 		}
-		if err := tmdbGet(ctx, "/watch/providers/"+kind+"?watch_region="+region, &d); err != nil {
+		if err := b.tmdbGet(ctx, "/watch/providers/"+kind+"?watch_region="+region, &d); err != nil {
 			log.Printf("tmdb providers %s %s: %v", kind, region, err)
 			return nil, false
 		}
