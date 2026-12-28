@@ -137,6 +137,7 @@ type result struct {
 	FirstAirDate string     `json:"firstAirDate,omitempty"`
 	Character    string     `json:"character,omitempty"` // person credits only
 	Job          string     `json:"job,omitempty"`
+	ProfilePath  string     `json:"profilePath,omitempty"` // people in search only
 	MediaInfo    *mediaInfo `json:"mediaInfo,omitempty"`
 }
 

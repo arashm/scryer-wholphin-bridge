@@ -268,7 +268,13 @@ func (b *bridge) search(ctx context.Context, r *http.Request, token string) (any
 	pg := queryInt(r, "page", 1)
 	empty := page{Page: pg, Results: []result{}}
 	q := strings.TrimSpace(r.URL.Query().Get("query"))
-	if q == "" || pg > 1 { // Scryer search has no paging: everything is on page 1
+	if q == "" {
+		return empty, nil
+	}
+	if b.tmdbKey != "" {
+		return b.tmdbSearch(ctx, token, q, pg)
+	}
+	if pg > 1 { // Scryer search has no paging: everything is on page 1
 		return empty, nil
 	}
 	var d struct {

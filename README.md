@@ -66,6 +66,7 @@ The bridge stores nothing. Each request carries the user's Scryer API key.
 
 Get a free key under *Settings → API* on [themoviedb.org](https://www.themoviedb.org/settings/api) and set `TMDB_API_KEY`. It fills these gaps in Scryer:
 
+- **Search.** Ranked movies, series, and people cards (opening an actor's filmography) with paging via TMDB's multi-search, marked with what's in your library or requested. Without a key, search falls back to Scryer.
 - **Actor pages.** Scryer has no person data, so without a key the "more from this actor" grid is empty. With one, the bridge gets the actor's movies and series from TMDB and marks which ones are in your library or requested, using Scryer.
 - **Detail pages.** Cast and crew (including the director), trailers, age ratings (movies and TV), taglines, missing overviews, and series episode runtimes. Fetched from TMDB while Scryer is queried, so pages don't load slower. If TMDB fails, the page loads without them.
 - **Recommended row.** On detail pages, *Similar* comes from Scryer and *Recommended* from TMDB's recommendations, marked with what's in your library or requested. Without a key the Recommended row is hidden, since it would repeat Similar.
@@ -101,10 +102,9 @@ With **Auto-approve** on, a request from the TV starts a real download immediate
 
 - **Play in Jellyfin** only appears when Scryer has a Jellyfin playback link for the title, which is often missing. Such items still show as Available.
 - List rows show January 1 of the release year (Scryer lists only carry the year). Detail pages have the real date.
-- Search returns a single page (up to 20 movies plus series).
+- Without `TMDB_API_KEY`: search returns a single unranked page (up to 20 movies plus series) with no people, and there are no genre rows, Discover filters, Recommended row or actor pages.
 - Upcoming rows are short: Scryer only knows a handful of unreleased titles (its upcoming sections plus titles tagged Announced/Upcoming).
 - Many discovery titles have no backdrop in Scryer. Without `TMDB_API_KEY`, their poster is shown as the backdrop instead.
-- Without `TMDB_API_KEY`: no genre rows, Discover filters, Recommended row or actor pages.
 - No username/password login, no 4K. See `PLAN.md`.
 
 ## Development

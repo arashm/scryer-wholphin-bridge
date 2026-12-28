@@ -440,3 +440,62 @@ func TestMovieRequestFlowReusesCachedMetadataAndStages(t *testing.T) {
 		t.Errorf("calls: meta=%d tmdb=%d stage=%d submit=%d, want 1 each", metaCalls.Load(), tmdbCalls.Load(), stageCalls.Load(), submitCalls.Load())
 	}
 }
+
+func TestTMDBMultiSearch(t *testing.T) {
+	var tmdbPaths []string
+	_, h := newTestBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer bad" {
+			w.Write([]byte(`{"data":{"me":null}}`))
+			return
+		}
+		w.Write([]byte(`{"data":{
+			"me":{"id":"u1"},
+			"t":[{"name":"Breaking Bad","facet":"SERIES","externalIds":[{"source":"tmdb","value":"1396"}],"episodesOwned":62,"episodesTotal":62}],
+			"qp":[],"qa":[]
+		}}`))
+	}, func(w http.ResponseWriter, r *http.Request) {
+		tmdbPaths = append(tmdbPaths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.RawQuery, "query=brad") {
+			w.Write([]byte(`{"total_pages":1,"total_results":1,"results":[{"id":287,"media_type":"person","name":"Brad Pitt","profile_path":"/face.jpg","known_for_department":"Acting","known_for":[{"title":"Fight Club"}]}]}`))
+			return
+		}
+		// Includes an adult movie and an empty person to verify both are skipped cleanly without shifting indexes.
+		w.Write([]byte(`{"total_pages":3,"total_results":50,"results":[
+			{"id":1396,"media_type":"tv","name":"Breaking Bad","overview":""},
+			{"id":999,"media_type":"movie","title":"Adult Film","adult":true},
+			{"id":287,"media_type":"person","name":"Brad Pitt","profile_path":"/face.jpg","known_for_department":"Acting","known_for":[{"title":"Fight Club"}]},
+			{"id":1,"media_type":"person","name":"Nobody"},
+			{"id":550,"media_type":"movie","title":"Fight Club","overview":"First rule"}
+		]}`))
+	}, "test-key", false)
+
+	rec := doReq(t, h, http.MethodGet, "/api/v1/search?query=breaking&page=1", "good", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("search = %d: %s", rec.Code, rec.Body.String())
+	}
+	var pg page
+	decodeBody(t, rec, &pg)
+	if pg.TotalPages != 3 || pg.TotalResults != 50 || len(pg.Results) != 3 {
+		t.Fatalf("page = %+v", pg)
+	}
+	if pg.Results[0].ID != 1396 || pg.Results[0].MediaType != "tv" || pg.Results[0].MediaInfo == nil || pg.Results[0].MediaInfo.Status != 5 {
+		t.Errorf("result[0] = %+v, want owned Breaking Bad", pg.Results[0])
+	}
+	if pg.Results[1].ID != 287 || pg.Results[1].MediaType != "person" || pg.Results[1].PosterPath != "/face.jpg" || pg.Results[1].Overview != "Acting: Fight Club" {
+		t.Errorf("result[1] = %+v, want Brad Pitt person card", pg.Results[1])
+	}
+	if pg.Results[2].ID != 550 || pg.Results[2].MediaType != "movie" || pg.Results[2].Title != "Fight Club" {
+		t.Errorf("result[2] = %+v, want Fight Club", pg.Results[2])
+	}
+	if len(tmdbPaths) != 1 {
+		t.Errorf("unexpected extra TMDB calls: %v", tmdbPaths)
+	}
+
+	// People-only search must still validate the Scryer API key.
+	rec = doReq(t, h, http.MethodGet, "/api/v1/search?query=brad&page=1", "bad", "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("people-only search with bad key = %d, want 401", rec.Code)
+	}
+}
