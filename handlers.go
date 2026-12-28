@@ -153,7 +153,13 @@ func (b *bridge) authMe(ctx context.Context, r *http.Request, token string) (any
 }
 
 func settingsPublic(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"initialized": true, "cacheImages": true, "movie4kEnabled": false, "series4kEnabled": false})
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"initialized":           true,
+		"cacheImages":           true,
+		"movie4kEnabled":        false,
+		"series4kEnabled":       false,
+		"enableSpecialEpisodes": false,
+	})
 }
 
 // ---- library lookup shared by every list ----
@@ -468,12 +474,13 @@ type metaSeries struct {
 	Network         string
 	GenresAndThemes []string
 	Seasons         []struct {
-		Number int
-		Label  string
+		Number      int
+		Label       string
+		EpisodeType string
 	}
 }
 
-const seriesFields = `name year firstAired overview posterUrl backgroundUrl network genresAndThemes seasons{number label}`
+const seriesFields = `name year firstAired overview posterUrl backgroundUrl network genresAndThemes seasons{number label episodeType}`
 
 func (b *bridge) tvDetails(ctx context.Context, r *http.Request, token string) (any, error) {
 	id, err := pathInt(r, "id")
@@ -522,10 +529,28 @@ func (b *bridge) tvDetails(ctx context.Context, r *http.Request, token string) (
 			}
 		}
 	}
-	seasons := []season{}
+	byNum := map[int]struct {
+		label    string
+		official bool
+	}{}
 	for _, x := range s.Seasons {
-		seasons = append(seasons, season{ID: x.Number, SeasonNumber: x.Number, Name: x.Label, EpisodeCount: episodes[x.Number]})
+		if x.Number <= 0 {
+			continue // ignore Season 0 (Specials) shells; Scryer monitors regular seasons only
+		}
+		cur, exists := byNum[x.Number]
+		official := x.EpisodeType == "official"
+		if !exists || (!cur.official && official) {
+			byNum[x.Number] = struct {
+				label    string
+				official bool
+			}{label: x.Label, official: official}
+		}
 	}
+	seasons := make([]season, 0, len(byNum))
+	for n, x := range byNum {
+		seasons = append(seasons, season{ID: n, SeasonNumber: n, Name: x.label, EpisodeCount: episodes[n]})
+	}
+	slices.SortFunc(seasons, func(a, b season) int { return a.SeasonNumber - b.SeasonNumber })
 	first := s.FirstAired
 	if first == "" {
 		first = yearDate(s.Year)

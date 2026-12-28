@@ -110,7 +110,12 @@ func TestDetailsTMDBExtrasCacheAndContentRatings(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"data":{
 			"me":{"id":"u1"},
-			"s":{"name":"Show","year":2024,"overview":"","posterUrl":"/images/media/aa11/w250","backgroundUrl":"/images/media/bb22/w1280","seasons":[{"number":1,"label":"Season 1"}]},
+			"s":{"name":"Show","year":2024,"overview":"","posterUrl":"/images/media/aa11/w250","backgroundUrl":"/images/media/bb22/w1280","seasons":[
+				{"number":0,"label":"Specials","episodeType":"official"},
+				{"number":2,"label":"Season 2","episodeType":"official"},
+				{"number":1,"label":"Season 1 (DVD)","episodeType":"dvd"},
+				{"number":1,"label":"Season 1","episodeType":"official"}
+			]},
 			"t":[],"qp":[],"qa":[]
 		}}`))
 	}, func(w http.ResponseWriter, r *http.Request) {
@@ -134,9 +139,11 @@ func TestDetailsTMDBExtrasCacheAndContentRatings(t *testing.T) {
 		t.Fatalf("tv details = %d: %s", rec.Code, rec.Body.String())
 	}
 	var got struct {
-		Overview       string `json:"overview"`
-		BackdropPath   string `json:"backdropPath"`
-		EpisodeRunTime []int  `json:"episodeRunTime"`
+		Overview       string   `json:"overview"`
+		BackdropPath   string   `json:"backdropPath"`
+		EpisodeRunTime []int    `json:"episodeRunTime"`
+		NumberOfSeason int      `json:"numberOfSeason"`
+		Seasons        []season `json:"seasons"`
 		ContentRatings struct {
 			Results []tmdbContentRating `json:"results"`
 		} `json:"contentRatings"`
@@ -147,6 +154,11 @@ func TestDetailsTMDBExtrasCacheAndContentRatings(t *testing.T) {
 	}
 	if got.EpisodeRunTime == nil {
 		t.Error("episodeRunTime should be [] not null")
+	}
+	if got.NumberOfSeason != 2 || len(got.Seasons) != 2 ||
+		got.Seasons[0].SeasonNumber != 1 || got.Seasons[0].Name != "Season 1" ||
+		got.Seasons[1].SeasonNumber != 2 || got.Seasons[1].Name != "Season 2" {
+		t.Errorf("seasons = %+v (numberOfSeason=%d), want [Season 1, Season 2] without Season 0 or duplicates", got.Seasons, got.NumberOfSeason)
 	}
 	if len(got.ContentRatings.Results) != 1 || got.ContentRatings.Results[0].Rating != "TV-MA" {
 		t.Errorf("contentRatings = %+v", got.ContentRatings.Results)
