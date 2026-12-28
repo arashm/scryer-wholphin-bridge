@@ -9,15 +9,18 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	defaultTMDBBaseURL = "https://api.themoviedb.org/3"
-	defaultCacheTTL    = 7 * 24 * time.Hour
-	defaultCacheMax    = 10000
-	tmdbConcurrency    = 8
+	defaultTMDBBaseURL  = "https://api.themoviedb.org/3"
+	defaultCacheTTL     = 7 * 24 * time.Hour
+	defaultMetaCacheTTL = 15 * time.Minute
+	defaultCacheMax     = 10000
+	defaultMetaCacheMax = 2000
+	tmdbConcurrency     = 8
 )
 
 type bridge struct {
@@ -28,7 +31,11 @@ type bridge struct {
 	dryRun          bool
 	client          *http.Client
 	cache           *ttlCache
+	metaCache       *ttlCache
 	tmdbSem         chan struct{}
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
+	bgWG            sync.WaitGroup
 }
 
 func newBridge(scryerURL, scryerPublicURL, tmdbKey string, dryRun bool) *bridge {
@@ -37,6 +44,7 @@ func newBridge(scryerURL, scryerPublicURL, tmdbKey string, dryRun bool) *bridge 
 	if scryerPublicURL == "" {
 		scryerPublicURL = scryerURL
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &bridge{
 		scryerURL:       scryerURL,
 		scryerPublicURL: scryerPublicURL,
@@ -45,8 +53,16 @@ func newBridge(scryerURL, scryerPublicURL, tmdbKey string, dryRun bool) *bridge 
 		dryRun:          dryRun,
 		client:          &http.Client{Timeout: 30 * time.Second},
 		cache:           newTTLCache(defaultCacheTTL, defaultCacheMax),
+		metaCache:       newTTLCache(defaultMetaCacheTTL, defaultMetaCacheMax),
 		tmdbSem:         make(chan struct{}, tmdbConcurrency),
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
 	}
+}
+
+func (b *bridge) close() {
+	b.bgCancel()
+	b.bgWG.Wait()
 }
 
 func main() {
@@ -91,8 +107,10 @@ func main() {
 
 	log.Printf("listening on %s, scryer %s", addr, b.scryerURL)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		b.close()
 		log.Fatal(err)
 	}
+	b.close()
 }
 
 func (b *bridge) routes() *http.ServeMux {

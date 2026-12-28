@@ -23,6 +23,7 @@ func newTestBridge(t *testing.T, scryerHandler, tmdbHandler http.HandlerFunc, tm
 	t.Cleanup(scryerSrv.Close)
 
 	b := newBridge(scryerSrv.URL, scryerSrv.URL, tmdbKey, dryRun)
+	t.Cleanup(b.close)
 	if tmdbHandler != nil {
 		tmdbSrv := httptest.NewServer(tmdbHandler)
 		t.Cleanup(tmdbSrv.Close)
@@ -358,5 +359,84 @@ func TestScryerErrorStatusPriority(t *testing.T) {
 	}
 	if got := (&scryerError{}).status(); got != http.StatusBadGateway {
 		t.Errorf("empty scryerError status = %d, want 502", got)
+	}
+}
+
+func TestMovieRequestFlowReusesCachedMetadataAndStages(t *testing.T) {
+	var metaCalls, stageCalls, submitCalls, tmdbCalls atomic.Int32
+	var pending atomic.Bool
+	stagedCh := make(chan struct{}, 1)
+
+	_, h := newTestBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		var req gqlRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		if !strings.Contains(req.Query, "metadataMovie") && strings.Contains(req.Query, "$id") {
+			t.Errorf("unused $id variable in query: %s", req.Query)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "stageMyRequestMetadata"):
+			stageCalls.Add(1)
+			select {
+			case stagedCh <- struct{}{}:
+			default:
+			}
+			w.Write([]byte(`{"data":{"stageMyRequestMetadata":{"metadataPartial":false}}}`))
+		case strings.Contains(req.Query, "submitMediaRequest"):
+			submitCalls.Add(1)
+			pending.Store(true)
+			w.Write([]byte(`{"data":{"r":{"requestId":"req-movie-42"}}}`))
+		default:
+			if strings.Contains(req.Query, "metadataMovie") {
+				metaCalls.Add(1)
+			}
+			qp := `[]`
+			if pending.Load() {
+				qp = `[{"id":"req-movie-42","facet":"MOVIE","status":"PENDING","title":"Dune","externalIds":[{"source":"tmdb","value":"42"}]}]`
+			}
+			w.Write([]byte(`{"data":{
+				"me":{"id":"u1"},
+				"m":{"name":"Dune","year":2021,"overview":"Spice","runtimeMinutes":155,"genresAndThemes":["Sci-Fi"]},
+				"t":[],
+				"qp":` + qp + `,
+				"qa":[],
+				"l":[{"id":"lib-movies","facet":"MOVIE"}]
+			}}`))
+		}
+	}, func(w http.ResponseWriter, r *http.Request) {
+		tmdbCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"overview":"Spice","backdrop_path":"/dune.jpg","tagline":"Fear is the mind-killer","credits":{"cast":[],"crew":[]},"videos":{"results":[]},"release_dates":{"results":[]}}`))
+	}, "test-key", false)
+
+	// 1. Open movie detail page: fetches Scryer metadata + TMDB extras and stages metadata in background.
+	rec := doReq(t, h, http.MethodGet, "/api/v1/movie/42", "k", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("initial GET /movie/42 = %d: %s", rec.Code, rec.Body.String())
+	}
+	<-stagedCh
+
+	// 2. Click Request: reuses cached Scryer metadata (no metadataMovie query).
+	rec = doReq(t, h, http.MethodPost, "/api/v1/request", "k", `{"mediaType":"movie","mediaId":42}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /request = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Wholphin refreshes movie detail page: reuses both Scryer metadata and TMDB extras, sees Pending.
+	rec = doReq(t, h, http.MethodGet, "/api/v1/movie/42", "k", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh GET /movie/42 = %d: %s", rec.Code, rec.Body.String())
+	}
+	var refreshed struct {
+		Title     string     `json:"title"`
+		Tagline   string     `json:"tagline"`
+		MediaInfo *mediaInfo `json:"mediaInfo"`
+	}
+	decodeBody(t, rec, &refreshed)
+	if refreshed.Title != "Dune" || refreshed.Tagline != "Fear is the mind-killer" || refreshed.MediaInfo == nil || refreshed.MediaInfo.Status != 2 {
+		t.Fatalf("unexpected refreshed movie: %+v", refreshed)
+	}
+	if metaCalls.Load() != 1 || tmdbCalls.Load() != 1 || stageCalls.Load() != 1 || submitCalls.Load() != 1 {
+		t.Errorf("calls: meta=%d tmdb=%d stage=%d submit=%d, want 1 each", metaCalls.Load(), tmdbCalls.Load(), stageCalls.Load(), submitCalls.Load())
 	}
 }

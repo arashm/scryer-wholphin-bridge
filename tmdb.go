@@ -238,96 +238,101 @@ type tmdbExtraResult struct {
 }
 
 // tmdbExtras fetches the details-page fields Scryer lacks: cast and crew, trailers, age ratings,
-// tagline and episode runtime (TV). It runs alongside the Scryer query, and its result is merged
-// into the response. Also populates the basics cache so the subsequent backdrop request avoids
-// another TMDB call. Empty without a key or on error, so the page still loads.
+// tagline and episode runtime (TV). It runs alongside the Scryer query, and its result is cached
+// and merged into the response. Also populates the basics cache so the subsequent backdrop request
+// avoids another TMDB call. Empty without a key or on error, so the page still loads.
 func (b *bridge) tmdbExtras(ctx context.Context, kind string, id int) <-chan tmdbExtraResult {
 	ch := make(chan tmdbExtraResult, 1)
 	if b.tmdbKey == "" {
 		ch <- tmdbExtraResult{}
 		return ch
 	}
+	key := "tmdb:extras:" + kind + ":" + strconv.Itoa(id)
+	if v, ok := cachedGet[tmdbExtraResult](b.cache, key); ok {
+		ch <- v
+		return ch
+	}
 	go func() {
-		if err := b.acquireTMDB(ctx); err != nil {
-			ch <- tmdbExtraResult{}
-			return
-		}
-		defer func() { <-b.tmdbSem }()
-		var d struct {
-			Overview       string
-			BackdropPath   string `json:"backdrop_path"`
-			Tagline        string
-			EpisodeRunTime []int `json:"episode_run_time"`
-			LastEpisode    *struct {
-				Runtime int
-			} `json:"last_episode_to_air"`
-			Credits struct{ Cast, Crew []tmdbPerson }
-			Videos  struct {
-				Results []struct{ Key, Name, Site, Type string }
+		ch <- cached(ctx, b.cache, key, func() (tmdbExtraResult, bool) {
+			if err := b.acquireTMDB(ctx); err != nil {
+				return tmdbExtraResult{}, false
 			}
-			ReleaseDates   struct{ Results []tmdbRelease }       `json:"release_dates"`
-			ContentRatings struct{ Results []tmdbContentRating } `json:"content_ratings"`
-		}
-		appendTo := "credits,videos,content_ratings"
-		if kind == "movie" {
-			appendTo = "credits,videos,release_dates"
-		}
-		if err := b.tmdbGet(ctx, "/"+kind+"/"+strconv.Itoa(id)+"?append_to_response="+appendTo, &d); err != nil {
-			log.Printf("tmdb %s %d: %v", kind, id, err)
-			ch <- tmdbExtraResult{}
-			return
-		}
-		b.cache.set("tmdb:"+kind+":"+strconv.Itoa(id), tmdbBasics{
-			Overview: d.Overview,
-			Backdrop: sanitizeTMDBBackdrop(d.BackdropPath),
-		})
-		videos := []map[string]string{}
-		for _, v := range d.Videos.Results {
-			if v.Site == "YouTube" && v.Type == "Trailer" { // Wholphin only shows trailers
-				videos = append(videos, map[string]string{"key": v.Key, "name": v.Name, "site": v.Site, "type": v.Type,
-					"url": "https://www.youtube.com/watch?v=" + url.QueryEscape(v.Key)})
+			defer func() { <-b.tmdbSem }()
+			var d struct {
+				Overview       string
+				BackdropPath   string `json:"backdrop_path"`
+				Tagline        string
+				EpisodeRunTime []int `json:"episode_run_time"`
+				LastEpisode    *struct {
+					Runtime int
+				} `json:"last_episode_to_air"`
+				Credits struct{ Cast, Crew []tmdbPerson }
+				Videos  struct {
+					Results []struct{ Key, Name, Site, Type string }
+				}
+				ReleaseDates   struct{ Results []tmdbRelease }       `json:"release_dates"`
+				ContentRatings struct{ Results []tmdbContentRating } `json:"content_ratings"`
 			}
-		}
-		out := map[string]any{
-			"tagline":       d.Tagline,
-			"credits":       map[string]any{"cast": seerrPeople(d.Credits.Cast), "crew": seerrPeople(d.Credits.Crew)},
-			"relatedVideos": videos,
-		}
-		if kind == "movie" {
-			// Wholphin shows the first certification of a country, so drop the dates without one
-			// (premieres, digital releases) or the rating is usually missing.
-			rels := []tmdbRelease{}
-			for _, r := range d.ReleaseDates.Results {
-				dates := r.Dates[:0]
-				for _, x := range r.Dates {
-					if x.Certification != "" {
-						dates = append(dates, x)
+			appendTo := "credits,videos,content_ratings"
+			if kind == "movie" {
+				appendTo = "credits,videos,release_dates"
+			}
+			if err := b.tmdbGet(ctx, "/"+kind+"/"+strconv.Itoa(id)+"?append_to_response="+appendTo, &d); err != nil {
+				log.Printf("tmdb %s %d: %v", kind, id, err)
+				return tmdbExtraResult{}, false
+			}
+			b.cache.set("tmdb:"+kind+":"+strconv.Itoa(id), tmdbBasics{
+				Overview: d.Overview,
+				Backdrop: sanitizeTMDBBackdrop(d.BackdropPath),
+			})
+			videos := []map[string]string{}
+			for _, v := range d.Videos.Results {
+				if v.Site == "YouTube" && v.Type == "Trailer" { // Wholphin only shows trailers
+					videos = append(videos, map[string]string{"key": v.Key, "name": v.Name, "site": v.Site, "type": v.Type,
+						"url": "https://www.youtube.com/watch?v=" + url.QueryEscape(v.Key)})
+				}
+			}
+			out := map[string]any{
+				"tagline":       d.Tagline,
+				"credits":       map[string]any{"cast": seerrPeople(d.Credits.Cast), "crew": seerrPeople(d.Credits.Crew)},
+				"relatedVideos": videos,
+			}
+			if kind == "movie" {
+				// Wholphin shows the first certification of a country, so drop the dates without one
+				// (premieres, digital releases) or the rating is usually missing.
+				rels := []tmdbRelease{}
+				for _, r := range d.ReleaseDates.Results {
+					dates := r.Dates[:0]
+					for _, x := range r.Dates {
+						if x.Certification != "" {
+							dates = append(dates, x)
+						}
+					}
+					if len(dates) > 0 {
+						r.Dates = dates
+						rels = append(rels, r)
 					}
 				}
-				if len(dates) > 0 {
-					r.Dates = dates
-					rels = append(rels, r)
+				out["releases"] = map[string]any{"results": rels}
+			} else {
+				rt := d.EpisodeRunTime
+				if len(rt) == 0 && d.LastEpisode != nil && d.LastEpisode.Runtime > 0 { // TMDB leaves it empty for most newer shows
+					rt = []int{d.LastEpisode.Runtime}
 				}
-			}
-			out["releases"] = map[string]any{"results": rels}
-		} else {
-			rt := d.EpisodeRunTime
-			if len(rt) == 0 && d.LastEpisode != nil && d.LastEpisode.Runtime > 0 { // TMDB leaves it empty for most newer shows
-				rt = []int{d.LastEpisode.Runtime}
-			}
-			if rt == nil {
-				rt = []int{}
-			}
-			out["episodeRunTime"] = rt
-			crs := []tmdbContentRating{}
-			for _, r := range d.ContentRatings.Results {
-				if r.Rating != "" {
-					crs = append(crs, r)
+				if rt == nil {
+					rt = []int{}
 				}
+				out["episodeRunTime"] = rt
+				crs := []tmdbContentRating{}
+				for _, r := range d.ContentRatings.Results {
+					if r.Rating != "" {
+						crs = append(crs, r)
+					}
+				}
+				out["contentRatings"] = map[string]any{"results": crs}
 			}
-			out["contentRatings"] = map[string]any{"results": crs}
-		}
-		ch <- tmdbExtraResult{fields: out, overview: d.Overview}
+			return tmdbExtraResult{fields: out, overview: d.Overview}, true
+		})
 	}()
 	return ch
 }

@@ -406,25 +406,38 @@ type metaMovie struct {
 	ExternalRatings []rating
 }
 
+const movieFields = `name year overview posterUrl backgroundUrl tmdbReleaseDate runtimeMinutes imdbId status genresAndThemes`
+
 func (b *bridge) movieDetails(ctx context.Context, r *http.Request, token string) (any, error) {
 	id, err := pathInt(r, "id")
 	if err != nil {
 		return nil, err
 	}
 	extras := b.tmdbExtras(ctx, "movie", id)
+	metaKey := "scryer:meta:movie:" + strconv.Itoa(id)
+	cachedMeta, hasMeta := cachedGet[metaMovie](b.metaCache, metaKey)
 	var d struct {
 		Me *struct{ ID string }
 		M  *metaMovie
 		T  []title
 		QP []scryerRequest
 		QA []scryerRequest
+		L  []struct{ ID, Facet string }
 	}
-	err = b.gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id}
-		m: metadataMovie(input:{tmdbId:$id, language:"en"}){ name year overview posterUrl backgroundUrl tmdbReleaseDate runtimeMinutes imdbId status genresAndThemes }
+	qHeader, vars := `query($s:[String!]!)`, map[string]any{"s": []string{strconv.Itoa(id)}}
+	metaQ := ""
+	if !hasMeta {
+		qHeader = `query($id:Int!,$s:[String!]!)`
+		vars["id"] = id
+		metaQ = `m: metadataMovie(input:{tmdbId:$id, language:"en"}){ ` + movieFields + ` }`
+	}
+	err = b.gql(ctx, token, qHeader+`{ me{id}
+		`+metaQ+`
 		t: titlesByExternalIds(source:"tmdb", values:$s){`+titleFields+`}
 		qp: myMediaRequests(facet:MOVIE, status:PENDING, limit:1000){`+requestFields+`}
-		qa: myMediaRequests(facet:MOVIE, status:APPROVED, limit:1000){`+requestFields+`} }`,
-		map[string]any{"id": id, "s": []string{strconv.Itoa(id)}}, &d)
+		qa: myMediaRequests(facet:MOVIE, status:APPROVED, limit:1000){`+requestFields+`}
+		l: libraries(permission:REQUEST){ id facet } }`,
+		vars, &d)
 	var se *scryerError
 	if err != nil && !(errors.As(err, &se) && se.onlyOn("m")) {
 		return nil, err
@@ -434,6 +447,11 @@ func (b *bridge) movieDetails(ctx context.Context, r *http.Request, token string
 	}
 	lib := newLibrary(d.T, append(d.QP, d.QA...), hashID(d.Me.ID))
 	m := d.M
+	if hasMeta {
+		m = &cachedMeta
+	} else if m != nil {
+		b.metaCache.set(metaKey, *m)
+	}
 	if m == nil {
 		t := lib.titles["movie:"+strconv.Itoa(id)]
 		if t == nil {
@@ -445,6 +463,10 @@ func (b *bridge) movieDetails(ctx context.Context, r *http.Request, token string
 		log.Printf("movie %d: metadata missing (%v), using library title", id, err)
 		m = &metaMovie{Name: t.Name, Year: t.Year, Overview: str(t.Overview), PosterURL: t.PosterURL, BackgroundURL: t.BackgroundURL}
 	}
+	mi := lib.mediaInfo("movie", id)
+	if mi == nil {
+		b.warmRequestMetadata(token, d.L, "MOVIE", id)
+	}
 	release := str(m.TmdbReleaseDate)
 	if release == "" {
 		release = yearDate(m.Year)
@@ -453,7 +475,7 @@ func (b *bridge) movieDetails(ctx context.Context, r *http.Request, token string
 		"id": id, "title": m.Name, "originalTitle": m.Name, "overview": m.Overview,
 		"posterPath": imagePath(m.PosterURL), "backdropPath": backdropPath("movie", id, m.BackgroundURL, m.PosterURL),
 		"releaseDate": release, "runtime": m.RuntimeMinutes, "imdbId": m.ImdbID, "status": m.Status,
-		"genres": genres(m.GenresAndThemes), "mediaInfo": lib.mediaInfo("movie", id),
+		"genres": genres(m.GenresAndThemes), "mediaInfo": mi,
 		"credits": map[string]any{"cast": []any{}, "crew": []any{}},
 	}
 	ex := <-extras
@@ -488,19 +510,30 @@ func (b *bridge) tvDetails(ctx context.Context, r *http.Request, token string) (
 		return nil, err
 	}
 	extras := b.tmdbExtras(ctx, "tv", id)
+	metaKey := "scryer:meta:tv:" + strconv.Itoa(id)
+	cachedMeta, hasMeta := cachedGet[metaSeries](b.metaCache, metaKey)
 	var d struct {
 		Me *struct{ ID string }
 		S  *metaSeries
 		T  []title
 		QP []scryerRequest
 		QA []scryerRequest
+		L  []struct{ ID, Facet string }
 	}
-	err = b.gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id}
-		s: metadataSeries(input:{tmdbId:$id, language:"en", includeEpisodes:false}){`+seriesFields+`}
+	qHeader, vars := `query($s:[String!]!)`, map[string]any{"s": []string{strconv.Itoa(id)}}
+	metaQ := ""
+	if !hasMeta {
+		qHeader = `query($id:Int!,$s:[String!]!)`
+		vars["id"] = id
+		metaQ = `s: metadataSeries(input:{tmdbId:$id, language:"en", includeEpisodes:false}){` + seriesFields + `}`
+	}
+	err = b.gql(ctx, token, qHeader+`{ me{id}
+		`+metaQ+`
 		t: titlesByExternalIds(source:"tmdb", values:$s){`+titleFields+`}
 		qp: myMediaRequests(status:PENDING, limit:1000){`+requestFields+`}
-		qa: myMediaRequests(status:APPROVED, limit:1000){`+requestFields+`} }`,
-		map[string]any{"id": id, "s": []string{strconv.Itoa(id)}}, &d)
+		qa: myMediaRequests(status:APPROVED, limit:1000){`+requestFields+`}
+		l: libraries(permission:REQUEST){ id facet } }`,
+		vars, &d)
 	var se *scryerError
 	if err != nil && !(errors.As(err, &se) && se.onlyOn("s")) {
 		return nil, err
@@ -511,6 +544,11 @@ func (b *bridge) tvDetails(ctx context.Context, r *http.Request, token string) (
 	lib := newLibrary(d.T, append(d.QP, d.QA...), hashID(d.Me.ID))
 	t := lib.titles["tv:"+strconv.Itoa(id)]
 	s := d.S
+	if hasMeta {
+		s = &cachedMeta
+	} else if s != nil {
+		b.metaCache.set(metaKey, *s)
+	}
 	if s == nil { // metadata failed: fall back to the library title
 		if t == nil {
 			if err != nil {
@@ -520,6 +558,10 @@ func (b *bridge) tvDetails(ctx context.Context, r *http.Request, token string) (
 		}
 		log.Printf("tv %d: metadata failed (%v), using library title", id, err)
 		s = &metaSeries{Name: t.Name, Year: t.Year, Overview: str(t.Overview), PosterURL: t.PosterURL, BackgroundURL: t.BackgroundURL}
+	}
+	mi := lib.mediaInfo("tv", id)
+	if mi == nil {
+		b.warmRequestMetadata(token, d.L, tvFacet(s.GenresAndThemes, t), id)
 	}
 	episodes := map[int]*int{}
 	if t != nil {
@@ -563,7 +605,7 @@ func (b *bridge) tvDetails(ctx context.Context, r *http.Request, token string) (
 		"id": id, "name": s.Name, "originalName": s.Name, "overview": s.Overview,
 		"posterPath": imagePath(s.PosterURL), "backdropPath": backdropPath("tv", id, s.BackgroundURL, s.PosterURL),
 		"firstAirDate": first, "genres": genres(s.GenresAndThemes), "networks": networks,
-		"seasons": seasons, "numberOfSeason": len(seasons), "mediaInfo": lib.mediaInfo("tv", id),
+		"seasons": seasons, "numberOfSeason": len(seasons), "mediaInfo": mi,
 		"credits": map[string]any{"cast": []any{}, "crew": []any{}},
 	}
 	ex := <-extras
@@ -651,6 +693,54 @@ func (b *bridge) listRequests(ctx context.Context, r *http.Request, token string
 	}, nil
 }
 
+func tvFacet(genresAndThemes []string, t *title) string {
+	if t != nil {
+		return t.Facet
+	}
+	for _, g := range genresAndThemes {
+		if strings.EqualFold(g, "anime") {
+			return "ANIME"
+		}
+	}
+	return "SERIES"
+}
+
+// warmRequestMetadata stages a title's metadata in Scryer in the background while the user is
+// viewing its detail page, so clicking Request submits without waiting on Scryer's metadata gateway.
+func (b *bridge) warmRequestMetadata(token string, libs []struct{ ID, Facet string }, facet string, tmdbID int) {
+	libID := ""
+	for _, l := range libs {
+		if l.Facet == facet {
+			libID = l.ID
+			break
+		}
+	}
+	if libID == "" {
+		return
+	}
+	key := "scryer:staged:" + facet + ":" + strconv.Itoa(tmdbID)
+	if _, ok := cachedGet[bool](b.metaCache, key); ok {
+		return
+	}
+	b.bgWG.Add(1)
+	go func() {
+		defer b.bgWG.Done()
+		ctx, cancel := context.WithTimeout(b.bgCtx, 15*time.Second)
+		defer cancel()
+		cached(ctx, b.metaCache, key, func() (bool, bool) {
+			in := map[string]any{
+				"libraryId":   libID,
+				"facet":       facet,
+				"externalIds": []map[string]string{{"source": "tmdb", "value": strconv.Itoa(tmdbID)}},
+			}
+			if err := b.gql(ctx, token, `mutation($in:StageMediaRequestMetadataInput!){ stageMyRequestMetadata(input:$in){ metadataPartial } }`, map[string]any{"in": in}, nil); err != nil {
+				return false, false
+			}
+			return true, true
+		})
+	}()
+}
+
 func (b *bridge) createRequest(ctx context.Context, r *http.Request, token string) (any, error) {
 	var body struct {
 		MediaType string `json:"mediaType"`
@@ -662,24 +752,35 @@ func (b *bridge) createRequest(ctx context.Context, r *http.Request, token strin
 	}
 	seasons := cleanSeasons(body.Seasons)
 
+	metaKey := "scryer:meta:" + body.MediaType + ":" + strconv.Itoa(body.MediaID)
+	cachedMovie, hasMovie := metaMovie{}, false
+	cachedSeries, hasSeries := metaSeries{}, false
+	if body.MediaType == "movie" {
+		cachedMovie, hasMovie = cachedGet[metaMovie](b.metaCache, metaKey)
+	} else {
+		cachedSeries, hasSeries = cachedGet[metaSeries](b.metaCache, metaKey)
+	}
+
 	var d struct {
 		Me *struct{ ID string }
-		M  *struct {
-			Name           string
-			Year           *int
-			Overview       string
-			RuntimeMinutes int
-		}
-		S *metaSeries
-		T []title
-		L []struct{ ID, Facet string }
+		M  *metaMovie
+		S  *metaSeries
+		T  []title
+		L  []struct{ ID, Facet string }
 	}
-	vars := map[string]any{"id": body.MediaID, "s": []string{strconv.Itoa(body.MediaID)}}
-	meta := `m: metadataMovie(input:{tmdbId:$id}){ name year overview runtimeMinutes }`
-	if body.MediaType == "tv" {
+	qHeader, vars := `query($s:[String!]!)`, map[string]any{"s": []string{strconv.Itoa(body.MediaID)}}
+	meta := ""
+	switch {
+	case body.MediaType == "movie" && !hasMovie:
+		qHeader = `query($id:Int!,$s:[String!]!)`
+		vars["id"] = body.MediaID
+		meta = `m: metadataMovie(input:{tmdbId:$id, language:"en"}){ ` + movieFields + ` }`
+	case body.MediaType == "tv" && !hasSeries:
+		qHeader = `query($id:Int!,$s:[String!]!)`
+		vars["id"] = body.MediaID
 		meta = `s: metadataSeries(input:{tmdbId:$id, language:"en", includeEpisodes:false}){` + seriesFields + `}`
 	}
-	err := b.gql(ctx, token, `query($id:Int!,$s:[String!]!){ me{id} `+meta+`
+	err := b.gql(ctx, token, qHeader+`{ me{id} `+meta+`
 		t: titlesByExternalIds(source:"tmdb", values:$s){ name facet year externalIds{source value} }
 		l: libraries(permission:REQUEST){ id facet } }`, vars, &d)
 	var se *scryerError
@@ -688,6 +789,16 @@ func (b *bridge) createRequest(ctx context.Context, r *http.Request, token strin
 	}
 	if d.Me == nil {
 		return nil, &httpError{http.StatusUnauthorized, "invalid Scryer API key"}
+	}
+	if hasMovie {
+		d.M = &cachedMovie
+	} else if d.M != nil {
+		b.metaCache.set(metaKey, *d.M)
+	}
+	if hasSeries {
+		d.S = &cachedSeries
+	} else if d.S != nil {
+		b.metaCache.set(metaKey, *d.S)
 	}
 
 	in := map[string]any{"externalIds": []map[string]string{{"source": "tmdb", "value": strconv.Itoa(body.MediaID)}}}
@@ -706,12 +817,7 @@ func (b *bridge) createRequest(ctx context.Context, r *http.Request, token strin
 		}
 	case body.MediaType == "tv" && d.S != nil:
 		in["title"], in["year"], in["overview"] = d.S.Name, d.S.Year, d.S.Overview
-		facet = "SERIES"
-		for _, g := range d.S.GenresAndThemes {
-			if strings.EqualFold(g, "anime") {
-				facet = "ANIME"
-			}
-		}
+		facet = tvFacet(d.S.GenresAndThemes, nil)
 	case t != nil:
 		in["title"], in["year"] = t.Name, t.Year
 	default:
@@ -914,6 +1020,20 @@ func newTTLCache(ttl time.Duration, maxSize int) *ttlCache {
 		m:        map[string]cacheEntry{},
 		inflight: map[string]*cacheFlight{},
 	}
+}
+
+func cachedGet[T any](c *ttlCache, key string) (T, bool) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, hit := c.m[key]; hit {
+		if now.Before(e.until) {
+			return e.v.(T), true
+		}
+		delete(c.m, key)
+	}
+	var zero T
+	return zero, false
 }
 
 func (c *ttlCache) set(key string, v any) {
